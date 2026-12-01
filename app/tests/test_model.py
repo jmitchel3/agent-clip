@@ -199,7 +199,8 @@ check(storeError == nil && clipStatus(recovered) == "failed",
       "Brief lock contention should recover via retry")
 
 // Unchanged rows are the same object across atomic rewrites, including legacy rows.
-let incremental = ClipStore()
+var resolutions = 0
+let incremental = ClipStore { path in resolutions += 1; return realPath(path) }
 let initial = "{\"id\":41,\"cmd\":\"echo a\",\"cwd\":\"/tmp\"}\n"
 try initial.write(to: storeURL, atomically: true, encoding: .utf8)
 incremental.refresh()
@@ -211,7 +212,8 @@ check(incremental.rows[0] === first && incremental.rows[1].canonicalCWD == first
 try initial.replacingOccurrences(of: "echo a", with: "echo replacement").write(to: storeURL, atomically: true, encoding: .utf8)
 incremental.refresh()
 check(incremental.rows.count == 1 && incremental.rows[0].cmd == "echo replacement", "Legacy edit or removal missed")
-print("Incremental row identity, canonical cwd, replacement and removal passed")
+check(resolutions == 1, "Shared clip directory was resolved again during refresh")
+print("Three refreshes: unchanged row identity preserved, one canonical lookup, replacement and removal passed")
 
 // A read failure must never become an empty store followed by a rewrite.
 try FileManager.default.removeItem(at: storeURL)
@@ -276,6 +278,21 @@ try file.write(contentsOf: Data("{\"id\":3}\n".utf8))
 try file.close()
 pump { notifications > afterRename }
 print("Watcher delivered atomic replacement and append in \(Double(DispatchTime.now().uptimeNanoseconds - eventStart) / 1e6) ms total")
+// A copy offered before a concurrent CLI replacement must never mark that replacement copied.
+let offered = "{\"id\":8,\"cmd\":\"echo offered\",\"cwd\":\"/tmp\",\"revision\":1}\n"
+try offered.write(to: storeURL, atomically: true, encoding: .utf8)
+var payload: String?
+let raceStore = AppStore { payload = $0; return true }
+raceStore.refresh()
+pump { raceStore.row(for: 8) != nil }
+let replacement = offered.replacingOccurrences(of: "offered", with: "replacement")
+try replacement.write(to: storeURL, atomically: true, encoding: .utf8)
+check(raceStore.copy(8, withCD: true, activeDir: "/private/tmp") == "echo offered" && payload == "echo offered",
+      "Copy must use the displayed row and cached canonical directory")
+pump { raceStore.row(for: 8)?.cmd == "echo replacement" }
+check(raceStore.row(for: 8)?.copies == 0 && raceStore.row(for: 8)?.status == "queued", "Stale copy misattributed")
+print("Concurrent CLI replacement reconciled without recording a copy against the new command")
+
 // Exercise the production write -> snapshot -> Unix socket path. The fake peer
 // acknowledges a unique final token only when both workspaces were reported.
 let sidebarRecords = """

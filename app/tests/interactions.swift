@@ -1,98 +1,171 @@
 
-// Concatenated with production declarations. Uses a private named pasteboard served by macOS.
+// Compile with the production declarations and drive the ordinary AppKit event loop.
 setbuf(stdout, nil)
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
 UserDefaults.standard.register(defaults: ["projectFilter": allProjects, "jumpToSession": false, "toasts": false])
 let board = NSPasteboard.withUniqueName()
-var releasedAt: UInt64 = 0
-var writtenAt: UInt64 = 0
+let surface = CommandLine.arguments[1]
+let id = 2000
+var didWrite: ((Double) -> Void)?
 let store = AppStore { command in
-    let wrote = writeClipboardText(command, to: board)
-    writtenAt = DispatchTime.now().uptimeNanoseconds
-    return wrote
+    let ok = writeClipboardText(command, to: board)
+    let written = ProcessInfo.processInfo.systemUptime
+    if ok { didWrite?(written) }
+    return ok
 }
 let delegate = AppDelegate(store: store)
-var publications = 0
-store.onChange = {
-    publications += 1
-    delegate.storeChanged()
-}
-func pump(_ condition: () -> Bool) {
-    let deadline = Date().addingTimeInterval(10)
-    while !condition() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.002)) }
-    precondition(condition(), "Timed out waiting for a store snapshot")
-}
-store.refresh()
-pump { store.rows.count == 2000 }
-print("Loaded 2,000 test clips")
-let id = 2000
-let expected = "echo test-2000"
-let picker = delegate.picker
-picker.reload()
-let menu = delegate.menu
-menu.autoenablesItems = false
-delegate.menuNeedsUpdate(menu)
-let menuIndex = menu.indexOfItem(withTag: id)
-precondition(menuIndex >= 0)
-let fd = open(lockURL.path, O_CREAT | O_WRONLY, 0o600)
-precondition(flock(fd, LOCK_EX | LOCK_NB) == 0)
-var samples: [String: [Double]] = [:]
+let input = DispatchQueue(label: "test.mouse", qos: .userInteractive)
+var latencies: [Double] = []
+var deliveryDelays: [Double] = []
+var handlingTimes: [Double] = []
+var copiesBefore = 0
+var held: Int32 = -1
+var eventStart = 0.0
+var delivered = 0.0
+var window: NSWindow!
+var point = NSPoint.zero
+var timeout: DispatchWorkItem?
 
-func measure(_ label: String, _ action: () -> Void) {
-    let before = publications
-    writtenAt = 0
-    releasedAt = DispatchTime.now().uptimeNanoseconds
-    action()
-    guard writtenAt >= releasedAt && board.string(forType: .string) == expected else { fatalError("Copy failed for \(label)") }
-    samples[label, default: []].append(Double(writtenAt - releasedAt) / 1e6)
-    precondition(publications > before && store.row(for: id)?.status == "copied", "Copy was not optimistic")
+let monitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseUp) { event in
+    if event.windowNumber == window?.windowNumber {
+        eventStart = event.timestamp
+        delivered = ProcessInfo.processInfo.systemUptime
+    }
+    return event
 }
 
-// The lock stays held across the first real NSMenu dispatch and its UI confirmation.
-measure("menu") { menu.performActionForItem(at: menuIndex) }
-precondition(flock(fd, LOCK_UN) == 0)
-close(fd)
-pump { publications >= 3 }
-let host = delegate.toast.panel.contentView!
-delegate.toast.hide()
-precondition(delegate.toast.panel.contentView === host)
-delegate.toast.show(.info, title: "Agent Clip interaction test", cmd: "")
-precondition(delegate.toast.panel.contentView === host)
-delegate.toast.hide()
-print("Host identity preserved through show/hide/show")
+func finish() {
+    let picker = delegate.picker
+    let host = delegate.toast.panel.contentView!
+    delegate.toast.hide()
+    precondition(delegate.toast.panel.contentView === host)
+    delegate.toast.show(.info, title: "Agent Clip interaction test", cmd: "")
+    precondition(delegate.toast.panel.contentView === host)
+    delegate.toast.hide()
+    print("Host identity preserved through show/hide/show")
 
-for _ in 0..<12 {
-    measure("menu") { menu.performActionForItem(at: menuIndex) }
-    measure("picker") { picker.copy(id) }
-    delegate.toastQueue = [id]
-    delegate.showNextToast()
-    measure("toast") { delegate.toast.onClick!() }
-    // Let the serial writer settle between bursts so the next batch includes disk activity.
-    let projected = store.row(for: id)
-    pump { store.row(for: id) !== projected }
+    let lock = open(lockURL.path, O_WRONLY)
+    precondition(flock(lock, LOCK_EX | LOCK_NB) == 0)
+    delegate.menuWillOpen(delegate.menu)
+    delegate.menuNeedsUpdate(delegate.menu)
+    for state in ["succeeded", "failed", "queued"] {
+        picker.perform(id, state)
+        precondition(store.row(for: id)?.status == state)
+    }
+    delegate.archive([id])
+    precondition(store.row(for: id) == nil && store.undoIDs == [id])
+    delegate.undoLastArchive()
+    precondition(store.row(for: id) != nil)
+    flock(lock, LOCK_UN)
+    close(lock)
+    store.queue.sync {}
+    print("Copy, menu open, done, failed, requeue, archive and undo passed with background-only I/O preconditions")
+    delegate.toast.hide()
+    board.releaseGlobally()
+    let values = latencies.sorted()
+    print(String(format: "%@ mouse-up to macOS pasteboard, n=%d, median %.3f ms, max %.3f ms; maximum input delivery %.3f ms",
+                 surface, values.count, values[values.count / 2], values.last!, deliveryDelays.max()!))
+    print(String(format: "%@ release-to-pasteboard p95 %.3f ms; maximum delivered-event-to-pasteboard %.3f ms",
+                 surface, values[Int(ceil(Double(values.count) * 0.95)) - 1], handlingTimes.max()!))
+    guard values.last! < 2 else {
+        print("Interaction gate exceeded 2 ms")
+        exit(1)
+    }
+    print("Interaction gate passed")
+    exit(0)
 }
 
-let held = open(lockURL.path, O_WRONLY)
-precondition(flock(held, LOCK_EX | LOCK_NB) == 0)
-delegate.menuNeedsUpdate(menu)
-for state in ["succeeded", "failed", "queued"] {
-    picker.perform(id, state)
-    precondition(store.row(for: id)?.status == state)
+func sendClick() {
+    eventStart = 0
+    copiesBefore = store.row(for: id)!.copies
+    if latencies.isEmpty {
+        held = open(lockURL.path, O_CREAT | O_WRONLY, 0o600)
+        precondition(flock(held, LOCK_EX | LOCK_NB) == 0)
+    }
+    let number = window.windowNumber
+    let location = point
+    let sequence = 2 * latencies.count + 1
+    func event(_ type: NSEvent.EventType, _ count: Int) -> NSEvent {
+        NSEvent.mouseEvent(with: type, location: location, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                           windowNumber: number, context: nil, eventNumber: count, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)!
+    }
+    let limit = DispatchWorkItem { fatalError("No pasteboard write after \(surface) click") }
+    timeout = limit
+    DispatchQueue.main.asyncAfter(deadline: .now() + 2, execute: limit)
+    app.postEvent(event(.leftMouseDown, sequence), atStart: false)
+    // Timestamp the release at the source, independently of main-thread scheduling.
+    input.asyncAfter(deadline: .now() + 0.04) {
+        app.postEvent(event(.leftMouseUp, sequence + 1), atStart: false)
+    }
 }
-delegate.archive([id])
-precondition(store.row(for: id) == nil && store.undoIDs == [id])
-delegate.undoLastArchive()
-precondition(store.row(for: id) != nil)
-flock(held, LOCK_UN)
-close(held)
-store.queue.sync {}
-print("Copy, menu open, done, failed, requeue, archive and undo passed with background-only I/O preconditions")
-delegate.toast.hide()
-board.releaseGlobally()
-for label in samples.keys.sorted() {
-    let values = samples[label]!.sorted()
-    print(String(format: "%@ action to macOS pasteboard, n=%d, median %.3f ms, p95 %.3f ms, max %.3f ms",
-                 label, values.count, values[values.count / 2], values[Int(Double(values.count - 1) * 0.95)], values.last!))
+
+didWrite = { written in
+    precondition(eventStart > 0 && delivered >= eventStart)
+    timeout?.cancel()
+    latencies.append((written - eventStart) * 1000)
+    deliveryDelays.append((delivered - eventStart) * 1000)
+    handlingTimes.append((written - delivered) * 1000)
+    DispatchQueue.main.async {
+        precondition(board.string(forType: .string) == "echo test-2000")
+        precondition(store.row(for: id)?.copies == copiesBefore + 1, "Missing optimistic copy")
+        if held >= 0 { flock(held, LOCK_UN); close(held); held = -1 }
+        if latencies.count == 12 {
+            // Allow the last writer to release the lock before checking the other actions.
+            store.queue.async { DispatchQueue.main.async { finish() } }
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { sendClick() }
+        }
+    }
 }
-precondition(samples.values.allSatisfy { $0.max()! < 2 }, "Click-to-clipboard exceeded 2 ms")
+
+func prepare() {
+    print("Loaded \(store.rows.count) test clips")
+    switch surface {
+    case "menu":
+        let menu = delegate.menu
+        menu.autoenablesItems = false
+        delegate.menuNeedsUpdate(menu)
+        let row = menu.item(withTag: id)!.view!
+        let panel = NSPanel(contentRect: row.bounds, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.contentView = row
+        panel.ignoresMouseEvents = true
+        panel.orderBack(nil)
+        window = panel
+        point = NSPoint(x: 30, y: 10)
+    case "picker":
+        // Host the production picker in a nonactivating panel so a benchmark can
+        // run without intercepting the user's typing or depending on global focus.
+        let picker = delegate.picker
+        picker.reload()
+        picker.model.query = "#2000"
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 660, height: 500),
+                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.ignoresMouseEvents = true
+        panel.contentView = picker.window.contentView
+        panel.orderBack(nil)
+        window = panel
+        point = NSPoint(x: 125, y: window.contentView!.bounds.height - 100)
+    case "toast":
+        delegate.toast.panel.ignoresMouseEvents = true
+        delegate.toastQueue = [id]
+        delegate.showNextToast()
+        window = delegate.toast.panel
+        point = NSPoint(x: 80, y: 13)
+    default: fatalError("Unknown surface")
+    }
+    window.displayIfNeeded()
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { sendClick() }
+}
+
+var started = false
+store.onChange = { confirmingCopy in
+    delegate.storeChanged(confirmingCopy: confirmingCopy)
+    if started && surface == "picker" { delegate.picker.reload() }
+    if !started && store.rows.count == 2000 {
+        started = true
+        DispatchQueue.main.async { prepare() }
+    }
+}
+DispatchQueue.main.async { store.refresh() }
+app.run()
