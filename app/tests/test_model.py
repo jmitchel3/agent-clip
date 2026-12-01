@@ -249,6 +249,20 @@ check(clipStatus(finalRecord) == "succeeded" && finalRecord["revision"] as? Int 
 check((finalRecord["history"] as? [Clip])?.compactMap { $0["action"] as? String } ==
     ["archive", "restore", "failed", "requeue", "succeeded"], "Queued writes lost or duplicated")
 print("Optimistic status and archive, rollback under lock, undo and ordered durable writes passed")
+var notifications = 0
+let watcher = StoreWatcher { notifications += 1 }
+pump { notifications > 0 }
+let initialNotifications = notifications
+let eventStart = DispatchTime.now().uptimeNanoseconds
+try "{\"id\":2}\n".write(to: storeURL, atomically: true, encoding: .utf8)
+pump { notifications > initialNotifications }
+let afterRename = notifications
+let file = try FileHandle(forWritingTo: storeURL)
+try file.seekToEnd()
+try file.write(contentsOf: Data("{\"id\":3}\n".utf8))
+try file.close()
+pump { notifications > afterRename }
+print("Watcher delivered atomic replacement and append in \(Double(DispatchTime.now().uptimeNanoseconds - eventStart) / 1e6) ms total")
 print("Swift model and store regression checks passed")
 '''
 

@@ -268,6 +268,7 @@ final class StoreWatcher {
     private var dirSource: DispatchSourceFileSystemObject?
     private var waitersSource: DispatchSourceFileSystemObject?
     private var fileSource: DispatchSourceFileSystemObject?
+    private var waitersIno: UInt64?
     private var fileIno: UInt64?
     private var scheduled = false
     private let onChange: () -> Void
@@ -297,7 +298,13 @@ final class StoreWatcher {
     }
 
     private func watchWaitersIfNeeded() {
-        if waitersSource == nil, FileManager.default.fileExists(atPath: waitersDir.path) {
+        var st = stat()
+        let ino = stat(waitersDir.path, &st) == 0 ? st.st_ino : nil
+        guard ino != waitersIno || (ino != nil && waitersSource == nil) else { return }
+        waitersSource?.cancel()
+        waitersSource = nil
+        waitersIno = ino
+        if ino != nil {
             waitersSource = watch(waitersDir.path, [.write, .delete, .rename]) { [weak self] in self?.changed() }
         }
     }
@@ -318,8 +325,8 @@ final class StoreWatcher {
     private func changed() {
         guard !scheduled else { return }
         scheduled = true
-        // Coalesce the burst of events one write produces before re-arming and reloading.
-        queue.asyncAfter(deadline: .now() + 0.03) { [weak self] in
+        // Coalesce the burst of events one write produces within one queue turn.
+        queue.async { [weak self] in
             self?.scheduled = false
             self?.watchWaitersIfNeeded()
             self?.watchFileIfNeeded()
@@ -2069,7 +2076,7 @@ struct ToastView: View {
 }
 
 /// One toast that changes state in place: pending (sticky, offers a new clip), copied (green, fades
-/// with Done/Failed controls; hover holds it, click copies again), info (brief). Draggable out of the way; ✕ shatters it.
+/// with Done/Failed controls; hover holds it, click copies again), info (brief). Drag to move it and click ✕ to dismiss.
 final class ToastController {
     let model = ToastModel()
     let panel = FloatingPanel(focusable: false)
@@ -2098,7 +2105,6 @@ final class ToastController {
     private var customTopLeft: NSPoint?
     private var hold: Double?
     private var fade = 0.0
-    private var shards: NSPanel?
 
     func show(_ style: ToastModel.Style, title: String, cmd: String, displayCmd: String? = nil, note: String = "", footer: String = "",
               clipID: Int? = nil, activeID: Int? = nil, waiterLabel: String? = nil,
@@ -2137,7 +2143,7 @@ final class ToastController {
     private func present() {
         if host == nil {
             let actions = ToastActions(
-                onClose: { [weak self] all in self?.shatter(dismissAll: all) },
+                onClose: { [weak self] all in self?.dismiss(all: all) },
                 onPreview: { [weak self] in if let id = self?.activeClipID { self?.onPreview?(id) } },
                 onCopyWithCD: { [weak self] in if let id = self?.activeClipID { self?.onCopyWithCD?(id) } },
                 onArchive: { [weak self] in if let id = self?.activeClipID { self?.onArchive?(id) } },
@@ -2263,148 +2269,12 @@ final class ToastController {
         isDragging = false
         customTopLeft = nil
         panel.orderOut(nil)
-        panel.contentView = nil
-        host = nil
     }
 
-    // MARK: Shatter
-
-    /// Breaks the toast into glass shards that burst away from the ✕ and fall (or fades out cleanly with Reduce Motion).
-    func shatter(dismissAll: Bool = false) {
-        onDismiss?(dismissAll)
-        if !dismissAll, clipID != nil { return }
-        if NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
-            NSAnimationContext.runAnimationGroup({ ctx in
-                ctx.duration = 0.15
-                panel.animator().alphaValue = 0
-            }, completionHandler: { [weak self] in
-                self?.hide()
-            })
-            return
-        }
-        guard panel.isVisible, let host, let image = snapshot(host) else { hide(); return }
-        let size = host.bounds.size
-        let pad: CGFloat = 260
-        let overlay = FloatingPanel(focusable: false)
-        overlay.ignoresMouseEvents = true
-        overlay.hasShadow = false
-        overlay.setFrame(panel.frame.insetBy(dx: -pad, dy: -pad), display: false)
-        let root = NSView(frame: NSRect(origin: .zero, size: overlay.frame.size))
-        root.wantsLayer = true
-        overlay.contentView = root
-        let scale = panel.backingScaleFactor
-
-        // Jittered grid, each cell split into two triangles.
-        let cols = 9, rows = 4
-        var pts: [[CGPoint]] = []
-        for r in 0...rows {
-            pts.append((0...cols).map { c in
-                let edgeX = c == 0 || c == cols, edgeY = r == 0 || r == rows
-                let jx = edgeX ? 0 : CGFloat.random(in: -0.35...0.35) * size.width / CGFloat(cols)
-                let jy = edgeY ? 0 : CGFloat.random(in: -0.35...0.35) * size.height / CGFloat(rows)
-                return CGPoint(x: CGFloat(c) * size.width / CGFloat(cols) + jx,
-                               y: CGFloat(r) * size.height / CGFloat(rows) + jy)
-            })
-        }
-        // ✕ sits top-right; layer space is y-up.
-        let impact = CGPoint(x: size.width - 20, y: size.height - 18)
-        var longest = 0.0
-        for r in 0..<rows {
-            for c in 0..<cols {
-                let a = pts[r][c], b = pts[r][c + 1], d = pts[r + 1][c], e = pts[r + 1][c + 1]
-                for tri in [[a, b, e], [a, e, d]] {
-                    longest = max(longest, addShard(tri, image: image, size: size, pad: pad, scale: scale,
-                                                    impact: impact, to: root.layer!))
-                }
-            }
-        }
-        panel.orderOut(nil)
-        overlay.orderFrontRegardless()
-        shards = overlay
-        let finish = { [weak self, weak overlay] in
-            overlay?.orderOut(nil)
-            if self?.shards === overlay { self?.shards = nil }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + longest + 0.05, execute: finish)
-        hide()
-    }
-
-    private func addShard(_ tri: [CGPoint], image: CGImage, size: CGSize, pad: CGFloat, scale: CGFloat,
-                          impact: CGPoint, to root: CALayer) -> Double {
-        let minX = tri.map(\.x).min()!, maxX = tri.map(\.x).max()!
-        let minY = tri.map(\.y).min()!, maxY = tri.map(\.y).max()!
-        let box = CGRect(x: minX, y: minY, width: max(maxX - minX, 1), height: max(maxY - minY, 1))
-
-        let shard = CALayer()
-        shard.frame = box.offsetBy(dx: pad, dy: pad)
-        let picture = CALayer()
-        picture.frame = CGRect(x: -box.minX, y: -box.minY, width: size.width, height: size.height)
-        picture.contents = image
-        picture.contentsScale = scale
-        shard.addSublayer(picture)
-        let mask = CAShapeLayer()
-        let path = CGMutablePath()
-        path.addLines(between: tri.map { CGPoint(x: $0.x - box.minX, y: $0.y - box.minY) })
-        path.closeSubpath()
-        mask.path = path
-        shard.mask = mask
-        root.addSublayer(shard)
-
-        let center = CGPoint(x: box.midX, y: box.midY)
-        var dx = center.x - impact.x, dy = center.y - impact.y
-        let dist = max(hypot(dx, dy), 1)
-        (dx, dy) = (dx / dist, dy / dist)
-        // Shards near the ✕ fly hardest.
-        let force = CGFloat.random(in: 90...170) * (1.4 - min(dist / size.width, 1))
-        let duration = Double.random(in: 0.55...0.85)
-        let start = shard.position
-        let end = CGPoint(x: start.x + dx * force * 1.6 + CGFloat.random(in: -20...20),
-                          y: start.y + dy * force * 0.6 - CGFloat.random(in: 120...220))
-
-        let move = CAKeyframeAnimation(keyPath: "position")
-        let arc = CGMutablePath()
-        arc.move(to: start)
-        arc.addQuadCurve(to: end, control: CGPoint(x: start.x + dx * force, y: start.y + max(dy, 0) * force + 30))
-        move.path = arc
-        move.timingFunction = CAMediaTimingFunction(name: .easeIn)
-        let spin = CABasicAnimation(keyPath: "transform.rotation.z")
-        spin.toValue = CGFloat.random(in: -3...3)
-        let shrink = CABasicAnimation(keyPath: "transform.scale")
-        shrink.toValue = CGFloat.random(in: 0.5...0.85)
-        let vanish = CABasicAnimation(keyPath: "opacity")
-        vanish.fromValue = 1
-        vanish.toValue = 0
-        vanish.timingFunction = CAMediaTimingFunction(controlPoints: 0.6, 0, 1, 1)
-
-        let group = CAAnimationGroup()
-        group.animations = [move, spin, shrink, vanish]
-        group.duration = duration
-        group.fillMode = .forwards
-        group.isRemovedOnCompletion = false
-        shard.opacity = 0
-        shard.add(group, forKey: "shatter")
-        return duration
-    }
-
-    /// The material background doesn't render offscreen, so paint an opaque stand-in behind the content.
-    private func snapshot(_ view: NSView) -> CGImage? {
-        let bounds = view.bounds
-        guard let rep = view.bitmapImageRepForCachingDisplay(in: bounds) else { return nil }
-        view.cacheDisplay(in: bounds, to: rep)
-        let image = NSImage(size: bounds.size, flipped: false) { rect in
-            view.effectiveAppearance.performAsCurrentDrawingAppearance {
-                let shape = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), xRadius: 12, yRadius: 12)
-                NSColor.windowBackgroundColor.setFill()
-                shape.fill()
-                NSColor.separatorColor.setStroke()
-                shape.stroke()
-            }
-            rep.draw(in: rect)
-            return true
-        }
-        var rect = CGRect(origin: .zero, size: bounds.size)
-        return image.cgImage(forProposedRect: &rect, context: nil,
-                             hints: [.ctm: AffineTransform(scale: view.window?.backingScaleFactor ?? 2)])
+    func dismiss(all: Bool) {
+        onDismiss?(all)
+        // A single dismissal can synchronously present the next queued clip in the same panel.
+        if all || clipID == nil { hide() }
     }
 }
 
