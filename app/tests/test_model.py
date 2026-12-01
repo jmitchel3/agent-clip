@@ -22,6 +22,7 @@ func row(_ id: Int, _ state: String = "queued", cwd: String = "/tmp/repo", group
     return ClipRow(data)
 }
 
+func checkModelAndDisk() throws {
 let model = PickerModel()
 model.load([row(3), row(2), row(1)])
 model.selection = 1
@@ -198,7 +199,8 @@ check(storeError == nil && clipStatus(recovered) == "failed",
       "Brief lock contention should recover via retry")
 
 // Unchanged rows are the same object across atomic rewrites, including legacy rows.
-let incremental = ClipStore()
+var resolutions = 0
+let incremental = ClipStore { path in resolutions += 1; return realPath(path) }
 let initial = "{\"id\":41,\"cmd\":\"echo a\",\"cwd\":\"/tmp\"}\n"
 try initial.write(to: storeURL, atomically: true, encoding: .utf8)
 incremental.refresh()
@@ -210,7 +212,8 @@ check(incremental.rows[0] === first && incremental.rows[1].canonicalCWD == first
 try initial.replacingOccurrences(of: "echo a", with: "echo replacement").write(to: storeURL, atomically: true, encoding: .utf8)
 incremental.refresh()
 check(incremental.rows.count == 1 && incremental.rows[0].cmd == "echo replacement", "Legacy edit or removal missed")
-print("Incremental row identity, canonical cwd, replacement and removal passed")
+check(resolutions == 1, "Shared clip directory was resolved again during refresh")
+print("Three refreshes: unchanged row identity preserved, one canonical lookup, replacement and removal passed")
 
 // A read failure must never become an empty store followed by a rewrite.
 try FileManager.default.removeItem(at: storeURL)
@@ -221,6 +224,15 @@ check(storeError != nil, "Read failure not surfaced")
 var isDirectory: ObjCBool = false
 check(FileManager.default.fileExists(atPath: storeURL.path, isDirectory: &isDirectory) && isDirectory.boolValue,
       "Read failure overwrote the store")
+}
+
+let checked = DispatchSemaphore(value: 0)
+DispatchQueue.global().async {
+    try! checkModelAndDisk()
+    checked.signal()
+}
+checked.wait()
+
 // Exercise the same asynchronous store used by the menu, picker and toast.
 try FileManager.default.removeItem(at: storeURL)
 try "{\"id\":1,\"cmd\":\"echo snapshot\"}\n".write(to: storeURL, atomically: true, encoding: .utf8)
@@ -247,7 +259,7 @@ uiStore.perform(.status("failed"), ids: [1])
 uiStore.perform(.status("queued"), ids: [1])
 uiStore.perform(.status("succeeded"), ids: [1])
 uiStore.queue.sync {}
-let finalRecord = try loadLines().first!.clip!
+let finalRecord = try JSONSerialization.jsonObject(with: Data(contentsOf: storeURL)) as! Clip
 check(clipStatus(finalRecord) == "succeeded" && finalRecord["revision"] as? Int == 1, "Rapid edits reordered")
 check((finalRecord["history"] as? [Clip])?.compactMap { $0["action"] as? String } ==
     ["archive", "restore", "failed", "requeue", "succeeded"], "Queued writes lost or duplicated")
@@ -266,6 +278,21 @@ try file.write(contentsOf: Data("{\"id\":3}\n".utf8))
 try file.close()
 pump { notifications > afterRename }
 print("Watcher delivered atomic replacement and append in \(Double(DispatchTime.now().uptimeNanoseconds - eventStart) / 1e6) ms total")
+// A copy offered before a concurrent CLI replacement must never mark that replacement copied.
+let offered = "{\"id\":8,\"cmd\":\"echo offered\",\"cwd\":\"/tmp\",\"revision\":1}\n"
+try offered.write(to: storeURL, atomically: true, encoding: .utf8)
+var payload: String?
+let raceStore = AppStore { payload = $0; return true }
+raceStore.refresh()
+pump { raceStore.row(for: 8) != nil }
+let replacement = offered.replacingOccurrences(of: "offered", with: "replacement")
+try replacement.write(to: storeURL, atomically: true, encoding: .utf8)
+check(raceStore.copy(8, withCD: true, activeDir: "/private/tmp") == "echo offered" && payload == "echo offered",
+      "Copy must use the displayed row and cached canonical directory")
+pump { raceStore.row(for: 8)?.cmd == "echo replacement" }
+check(raceStore.row(for: 8)?.copies == 0 && raceStore.row(for: 8)?.status == "queued", "Stale copy misattributed")
+print("Concurrent CLI replacement reconciled without recording a copy against the new command")
+
 // Exercise the production write -> snapshot -> Unix socket path. The fake peer
 // acknowledges a unique final token only when both workspaces were reported.
 let sidebarRecords = """
