@@ -614,44 +614,35 @@ func herdrFocusedDirectory() -> String? {
     return (focused?["foreground_cwd"] as? String) ?? (focused?["cwd"] as? String)
 }
 
-enum FrontTerminalSource {
-    case tty(String)
-    case directory(String)
-    case herdr
+enum FrontTerminalSource: String {
+    case terminal = "com.apple.Terminal"
+    case iterm = "com.googlecode.iterm2"
+    case ghostty = "com.mitchellh.ghostty"
+    case herdr = "dev.herdr.app"
 }
 
-/// Inspects the frontmost terminal app (Terminal.app, iTerm2, Ghostty, or Herdr.app) on main.
+/// Capture the target before showing the picker changes the frontmost application.
 func frontTerminalSource() -> FrontTerminalSource? {
-    guard let bid = NSWorkspace.shared.frontmostApplication?.bundleIdentifier else { return nil }
-    switch bid {
-    case "com.apple.Terminal":
-        guard let reply = try? ttyEvent.sendEvent(options: [.waitForReply], timeout: 1),
-              let tty = reply.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))?.stringValue,
-              tty.hasPrefix("/dev/") else { return nil }
-        return .tty(tty)
-    case "com.googlecode.iterm2":
-        guard let tty = runAppleScript("tell application \"iTerm2\" to get tty of current session of current window")?.stringValue,
-              tty.hasPrefix("/dev/") else { return nil }
-        return .tty(tty)
-    case "com.mitchellh.ghostty":
-        if let dir = runAppleScript("tell application \"Ghostty\" to get working directory of focused terminal of front window")?.stringValue,
-           !dir.isEmpty {
-            return .directory(dir)
-        }
-        return nil
-    case "dev.herdr.app":
-        return .herdr
-    default:
-        return nil
-    }
+    NSWorkspace.shared.frontmostApplication?.bundleIdentifier.flatMap(FrontTerminalSource.init(rawValue:))
 }
 
 func directory(from source: FrontTerminalSource) -> String? {
+    if source == .herdr { return herdrFocusedDirectory() }
+    let events = TerminalEvents(source)
+    let object: NSAppleEventDescriptor
     switch source {
-    case .tty(let tty): return shellDirectory(onTTY: tty)
-    case .directory(let dir): return dir
-    case .herdr: return herdrFocusedDirectory()
+    case .terminal:
+        let window = objectSpecifier("cwin", in: .null(), form: "indx", NSAppleEventDescriptor(int32: 1))
+        object = events.property("ttty", of: events.property("tcnt", of: window))
+    case .iterm:
+        object = events.property("Stty", of: events.property("Wcsn", of: events.property("Crwn")))
+    case .ghostty:
+        let tab = events.property("GWsT", of: events.property("GFWn"))
+        return events.get(events.property("Gwdr", of: events.property("GTfT", of: tab)))?.stringValue
+    case .herdr: return nil
     }
+    guard let tty = events.get(object)?.stringValue, tty.hasPrefix("/dev/") else { return nil }
+    return shellDirectory(onTTY: tty)
 }
 
 func fourCC(_ s: String) -> FourCharCode { s.utf8.reduce(0) { $0 << 8 | FourCharCode($1) } }
@@ -666,19 +657,37 @@ func objectSpecifier(_ want: String, in container: NSAppleEventDescriptor, form:
     return rec.coerce(toDescriptorType: DescType(typeObjectSpecifier)) ?? rec
 }
 
-/// `get tty of selected tab of front window` as a raw Apple Event. Same answer and permission as the
-/// AppleScript, without loading the AppleScript interpreter (about 15 MB and 50 ms on first use).
-let ttyEvent: NSAppleEventDescriptor = {
-    let window = objectSpecifier("cwin", in: .null(), form: "indx", NSAppleEventDescriptor(int32: 1))
-    let tab = objectSpecifier("prop", in: window, form: "prop", NSAppleEventDescriptor(typeCode: fourCC("tcnt")))
-    let tty = objectSpecifier("prop", in: tab, form: "prop", NSAppleEventDescriptor(typeCode: fourCC("ttty")))
-    let event = NSAppleEventDescriptor(eventClass: AEEventClass(kAECoreSuite), eventID: AEEventID(kAEGetData),
-                                       targetDescriptor: NSAppleEventDescriptor(bundleIdentifier: "com.apple.Terminal"),
-                                       returnID: AEReturnID(kAutoGenerateReturnID),
-                                       transactionID: AETransactionID(kAnyTransactionID))
-    event.setParam(tty, forKeyword: AEKeyword(keyDirectObject))
-    return event
-}()
+/// Target-specific object and command codes come from the applications' scripting dictionaries.
+struct TerminalEvents {
+    let target: NSAppleEventDescriptor
+    init(_ source: FrontTerminalSource) { target = NSAppleEventDescriptor(bundleIdentifier: source.rawValue) }
+
+    func property(_ code: String, of object: NSAppleEventDescriptor = .null()) -> NSAppleEventDescriptor {
+        objectSpecifier("prop", in: object, form: "prop", NSAppleEventDescriptor(typeCode: fourCC(code)))
+    }
+
+    @discardableResult
+    func send(_ suite: String, _ command: String, to object: NSAppleEventDescriptor,
+              value: NSAppleEventDescriptor? = nil) -> NSAppleEventDescriptor? {
+        dispatchPrecondition(condition: .notOnQueue(.main))
+        let event = NSAppleEventDescriptor(eventClass: fourCC(suite), eventID: fourCC(command), targetDescriptor: target,
+                                           returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID))
+        event.setParam(object, forKeyword: AEKeyword(keyDirectObject))
+        if let value { event.setParam(value, forKeyword: AEKeyword(keyAEData)) }
+        guard let reply = try? event.sendEvent(options: [.waitForReply, .neverInteract], timeout: 1),
+              reply.paramDescriptor(forKeyword: AEKeyword(keyErrorNumber))?.int32Value ?? 0 == 0 else { return nil }
+        return reply.paramDescriptor(forKeyword: AEKeyword(keyDirectObject))
+    }
+
+    func get(_ object: NSAppleEventDescriptor) -> NSAppleEventDescriptor? { send("core", "getd", to: object) }
+
+    func elements(_ code: String, of container: NSAppleEventDescriptor = .null()) -> [NSAppleEventDescriptor] {
+        var all = fourCC("all ")
+        guard let ordinal = NSAppleEventDescriptor(descriptorType: typeAbsoluteOrdinal, bytes: &all, length: 4),
+              let list = get(objectSpecifier(code, in: container, form: "indx", ordinal)) else { return [] }
+        return (0..<list.numberOfItems).compactMap { list.atIndex($0 + 1) }
+    }
+}
 
 /// Working directory of the innermost shell on a tty, via libproc (no ps/lsof processes).
 func shellDirectory(onTTY tty: String) -> String? {
@@ -729,93 +738,79 @@ func hostApp(ofTTY tty: String) -> NSRunningApplication? {
     return nil
 }
 
-/// tty of a herdr client shown in some terminal app (the server runs detached, without one).
-func herdrClientTTY() -> String? {
-    var pids = [pid_t](repeating: 0, count: Int(proc_listallpids(nil, 0)) + 64)
-    let n = proc_listallpids(&pids, Int32(pids.count * MemoryLayout<pid_t>.size))
-    for pid in pids.prefix(max(0, Int(n))) where pid > 0 {
-        var name = [CChar](repeating: 0, count: 256)
+/// Search only descendants of terminal hosts, starting with the frontmost host. A
+/// detached herdr server has no tty; a client inherits the tty of its terminal.
+func herdrClientTTY(preferred: pid_t?) -> String? {
+    let hosts = NSWorkspace.shared.runningApplications.filter {
+        guard let id = $0.bundleIdentifier else { return false }
+        return FrontTerminalSource(rawValue: id) != nil ||
+            ["net.kovidgoyal.kitty", "org.alacritty", "com.github.wez.wezterm", "com.microsoft.VSCode",
+             "dev.warp.Warp-Stable"].contains(id)
+    }
+    var pending = hosts.map(\.processIdentifier)
+    if let preferred { pending.append(preferred) }
+    var seen = Set<pid_t>()
+    while let pid = pending.popLast() {
+        guard seen.insert(pid).inserted else { continue }
+        var name = [CChar](repeating: 0, count: 64)
         proc_name(pid, &name, UInt32(name.count))
-        guard String(cString: name) == "herdr", let info = bsdInfo(pid), info.e_tdev != UInt32.max, info.e_tdev != 0,
-              let dev = devname(dev_t(bitPattern: info.e_tdev), mode_t(S_IFCHR)) else { continue }
-        let tty = "/dev/" + String(cString: dev)
-        if hostApp(ofTTY: tty) != nil { return tty }
+        if String(cString: name) == "herdr", let info = bsdInfo(pid), info.e_tdev != UInt32.max, info.e_tdev != 0,
+           let dev = devname(dev_t(bitPattern: info.e_tdev), mode_t(S_IFCHR)) { return "/dev/" + String(cString: dev) }
+        var children = [pid_t](repeating: 0, count: 16)
+        while true {
+            let count = Int(proc_listchildpids(pid, &children, Int32(children.count * MemoryLayout<pid_t>.stride)))
+            if count < children.count {
+                pending.append(contentsOf: children.prefix(max(0, count)).filter { $0 > 0 })
+                break
+            }
+            children = [pid_t](repeating: 0, count: children.count * 2)
+        }
     }
     return nil
 }
 
-func appleScriptString(_ s: String) -> String {
-    "\"" + s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"") + "\""
-}
-
-@discardableResult
-func runAppleScript(_ source: String) -> NSAppleEventDescriptor? {
-    var error: NSDictionary?
-    return NSAppleScript(source: source)?.executeAndReturnError(&error)
-}
-
-/// Ghostty doesn't expose ttys, so pick the terminal whose directory best matches the agent's:
-/// the same folder, else its closest parent, else any folder in the same project.
-func ghosttyTerminal(near cwd: String) -> String? {
-    guard let reply = runAppleScript("tell application \"Ghostty\" to get {id, working directory} of terminals"),
-          reply.numberOfItems == 2, let ids = reply.atIndex(1), let dirs = reply.atIndex(2) else { return nil }
-    let want = realPath(cwd)
-    let project = projectName(forDirectory: cwd)
-    var best: (score: Int, id: String)?
-    for i in stride(from: 1, through: min(ids.numberOfItems, dirs.numberOfItems), by: 1) {
-        guard let id = ids.atIndex(i)?.stringValue, var dir = dirs.atIndex(i)?.stringValue, !dir.isEmpty else { continue }
-        dir = realPath(dir)
-        let score = dir == want ? Int.max
-            : want.hasPrefix(dir.hasSuffix("/") ? dir : dir + "/") ? dir.count
-            : projectName(forDirectory: dir) == project ? 1 : 0
-        if score > 0, score > (best?.score ?? 0) { best = (score, id) }
-    }
-    return best?.id
-}
-
-/// Raises the window and tab showing `tty` in the app that hosts it. Main thread (NSAppleScript).
 func revealTerminal(tty: String, app: NSRunningApplication, cwd: String?) {
-    let target = appleScriptString(tty)
-    switch app.bundleIdentifier {
-    case "com.apple.Terminal":
-        runAppleScript("""
-        tell application "Terminal"
-          repeat with w in windows
-            repeat with t in tabs of w
-              if tty of t is \(target) then
-                set selected of t to true
-                set index of w to 1
-                return
-              end if
-            end repeat
-          end repeat
-        end tell
-        """)
-    case "com.googlecode.iterm2":
-        runAppleScript("""
-        tell application "iTerm2"
-          repeat with w in windows
-            repeat with t in tabs of w
-              repeat with s in sessions of t
-                if tty of s is \(target) then
-                  select w
-                  select t
-                  select s
-                  return
-                end if
-              end repeat
-            end repeat
-          end repeat
-        end tell
-        """)
-    case "com.mitchellh.ghostty":
-        if let cwd, let id = ghosttyTerminal(near: cwd) {
-            runAppleScript("tell application \"Ghostty\" to focus (first terminal whose id is \(appleScriptString(id)))")
+    defer { DispatchQueue.main.async { activate(app) } }
+    guard let id = app.bundleIdentifier, let source = FrontTerminalSource(rawValue: id) else { return }
+    let events = TerminalEvents(source)
+    switch source {
+    case .herdr: return
+    case .ghostty:
+        let terminals = events.elements("Gtrm")
+        if let exact = terminals.first(where: { events.get(events.property("Gtty", of: $0))?.stringValue == tty }) {
+            events.send("Ghst", "Fcus", to: exact)
+            return
         }
-    default:
-        break
+        // Older Ghostty versions expose only the terminal directory.
+        guard let cwd else { return }
+        let want = realPath(cwd)
+        let project = projectName(forDirectory: cwd)
+        var best: (score: Int, terminal: NSAppleEventDescriptor)?
+        for terminal in terminals {
+            guard let path = events.get(events.property("Gwdr", of: terminal))?.stringValue, !path.isEmpty else { continue }
+            let dir = realPath(path)
+            let score = dir == want ? Int.max : want.hasPrefix(dir.hasSuffix("/") ? dir : dir + "/") ? dir.count
+                : projectName(forDirectory: dir) == project ? 1 : 0
+            if score > (best?.score ?? 0) { best = (score, terminal) }
+        }
+        if let best { events.send("Ghst", "Fcus", to: best.terminal) }
+    case .iterm, .terminal:
+        for window in events.elements("cwin") {
+            for tab in events.elements(source == .iterm ? "Trmt" : "ttab", of: window) {
+                if source == .terminal {
+                    guard events.get(events.property("ttty", of: tab))?.stringValue == tty else { continue }
+                    events.send("core", "setd", to: events.property("tbsl", of: tab), value: NSAppleEventDescriptor(boolean: true))
+                    events.send("core", "setd", to: events.property("pidx", of: window), value: NSAppleEventDescriptor(int32: 1))
+                } else {
+                    guard let session = events.elements("Trms", of: tab).first(where: {
+                        events.get(events.property("Stty", of: $0))?.stringValue == tty
+                    }) else { continue }
+                    for object in [window, tab, session] { events.send("Itrm", "slct", to: object) }
+                }
+                return
+            }
+        }
     }
-    activate(app)
 }
 
 func activate(_ app: NSRunningApplication) {
@@ -835,6 +830,7 @@ func activate(_ app: NSRunningApplication) {
 /// `agent-clip focus`), else its terminal tab.
 func jumpToOrigin(_ row: ClipRow) {
     guard row.herdrPane != nil || row.hcTerminal != nil || row.tty != nil else { return }
+    let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
     DispatchQueue.global(qos: .userInitiated).async {
         var tty = row.tty
         var cwd: String? = row.cwd
@@ -851,11 +847,11 @@ func jumpToOrigin(_ row: ClipRow) {
                     return
                 }
                 // herdr now shows the pane; raise whichever terminal the herdr client lives in.
-                if p.terminationStatus == 0, which == "herdr", let client = herdrClientTTY() { tty = client; cwd = nil }
+                if p.terminationStatus == 0, which == "herdr", let client = herdrClientTTY(preferred: frontPID) { tty = client; cwd = nil }
             }
         }
         guard let tty, let app = hostApp(ofTTY: tty) else { return }
-        DispatchQueue.main.async { revealTerminal(tty: tty, app: app, cwd: cwd) }
+        revealTerminal(tty: tty, app: app, cwd: cwd)
     }
 }
 
@@ -2304,6 +2300,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Most recently active non-Agent-Clip application, so dismissing or clicking a toast returns focus cleanly.
     var lastExternalApp: NSRunningApplication?
     /// Project and directory of the front terminal tab, resolved when the menu opens or a terminal activates.
+    private var projectRequest = 0
     var activeProject: String?
     var activeDirectory: String?
     var hotkeyWarnings: [String] = []
@@ -2353,20 +2350,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         picker.show(project: filter == allProjects ? nil : filter, activeDirectory: activeDirectory, previewID: id)
     }
 
-    /// Reads front terminal handle on main, resolves cwd + project off main, and notifies if changed.
-    func resolveActiveProjectAsync(_ changed: @escaping () -> Void) {
-        guard filterSetting == autoProject, let source = frontTerminalSource() else { return }
-        DispatchQueue.global(qos: .userInteractive).async {
-            guard let raw = directory(from: source) else { return }
-            let dir = realPath(raw)
-            let project = projectName(forDirectory: dir)
+    /// Capture the target on main; send events and resolve the directory on a worker.
+    func resolveActiveProjectAsync(_ completion: @escaping (Bool) -> Void) {
+        guard filterSetting == autoProject, let source = frontTerminalSource() else { completion(false); return }
+        projectRequest &+= 1
+        let request = projectRequest
+        DispatchQueue.global(qos: .userInitiated).async {
+            let dir = directory(from: source).flatMap { $0.isEmpty ? nil : realPath($0) }
+            let project = dir.map(projectName(forDirectory:))
             DispatchQueue.main.async {
-                let dirChanged = dir != self.activeDirectory
-                let projChanged = project != self.activeProject
-                guard dirChanged || projChanged else { return }
+                guard request == self.projectRequest, self.filterSetting == autoProject,
+                      let dir, let project else { completion(false); return }
+                let changed = dir != self.activeDirectory || project != self.activeProject
                 self.activeDirectory = dir
                 self.activeProject = project
-                changed()
+                completion(changed)
             }
         }
     }
@@ -2397,7 +2395,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.storeChanged()
         }
         watcher = StoreWatcher { [weak self] in self?.store.refresh() }
-        resolveActiveProjectAsync {}
+        resolveActiveProjectAsync { _ in }
         // ✕ dismisses the current clip (advancing to the next); ⌥-click dismisses the whole burst.
         toast.onDismiss = { [weak self] dismissAll in
             guard let self else { return }
@@ -2452,8 +2450,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                app.bundleIdentifier != Bundle.main.bundleIdentifier {
                 self.lastExternalApp = app
             }
-            self.resolveActiveProjectAsync {
-                guard self.pickerLoaded, self.picker.isVisible else { return }
+            self.resolveActiveProjectAsync { changed in
+                guard changed, self.pickerLoaded, self.picker.isVisible else { return }
                 let project = self.filter == allProjects ? nil : self.filter
                 self.picker.model.home = project
                 self.picker.model.activeDirectory = self.activeDirectory
@@ -2462,7 +2460,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if registerHotKey(id: 1, keyCode: kVK_ANSI_C, modifiers: cmdKey | shiftKey, handler: { [weak self] in self?.togglePicker() }) != noErr {
             hotkeyWarnings.append("⌘⇧C (picker) is already in use by another app")
         }
-        if registerHotKey(id: 2, keyCode: kVK_ANSI_C, modifiers: controlKey | optionKey, handler: { [weak self] in self?.copyNewest() }) != noErr {
+        if registerHotKey(id: 2, keyCode: kVK_ANSI_C, modifiers: controlKey | optionKey, handler: { [weak self] in
+            self?.resolveActiveProjectAsync { _ in self?.copyNewest() }
+        }) != noErr {
             hotkeyWarnings.append("⌃⌥C (copy newest) is already in use by another app")
         }
         if !hotkeyWarnings.isEmpty {
@@ -2583,28 +2583,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func togglePicker() {
         if pickerLoaded, picker.isVisible { picker.hide(); return }
         pickerLoaded = true
-        // Capture the front terminal handle before activating Agent Clip for the picker window.
-        let source = filterSetting == autoProject ? frontTerminalSource() : nil
-        // Draw immediately with the last known project; correct it if the front tab differs.
-        picker.show(project: filter == allProjects ? nil : filter, activeDirectory: activeDirectory)
-        if let source {
-            DispatchQueue.global(qos: .userInteractive).async {
-                guard let raw = directory(from: source) else { return }
-                let dir = realPath(raw)
-                let project = projectName(forDirectory: dir)
-                DispatchQueue.main.async {
-                    let dirChanged = dir != self.activeDirectory
-                    let projChanged = project != self.activeProject
-                    self.activeDirectory = dir
-                    self.activeProject = project
-                    guard (dirChanged || projChanged), self.picker.isVisible else { return }
-                    let p = self.filter == allProjects ? nil : self.filter
-                    self.picker.model.home = p
-                    self.picker.model.activeDirectory = self.activeDirectory
-                    self.picker.model.scope = p
-                }
-            }
+        resolveActiveProjectAsync { changed in
+            guard changed, self.picker.isVisible else { return }
+            let project = self.filter == allProjects ? nil : self.filter
+            self.picker.model.home = project
+            self.picker.model.activeDirectory = self.activeDirectory
+            self.picker.model.scope = project
         }
+        picker.show(project: filter == allProjects ? nil : filter, activeDirectory: activeDirectory)
     }
 
     /// Newest uncopied clip in the current filter, else the newest one.
@@ -2616,6 +2602,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         if let cmd = store.copy(row.id) { confirmCopy(row.id, cmd) }
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        resolveActiveProjectAsync { changed in
+            if changed { self.menuNeedsUpdate(menu) }
+        }
     }
 
     // Opening the menu reads the latest published snapshot.
