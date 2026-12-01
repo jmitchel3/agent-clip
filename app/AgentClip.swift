@@ -121,15 +121,6 @@ func saveLines(_ lines: [StoreLine]) throws {
     }
 }
 
-/// Refreshes herdr's per-space `$clips` sidebar count after the app's own writes (the CLI does
-/// this after its writes). Skipped when no herdr session is listening on its default socket.
-func syncHerdr() {
-    let config = ProcessInfo.processInfo.environment["XDG_CONFIG_HOME"].map { URL(fileURLWithPath: $0) }
-        ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config")
-    guard FileManager.default.fileExists(atPath: config.appendingPathComponent("herdr/herdr.sock").path) else { return }
-    try? cliProcess(["herdr-sync"])?.run()
-}
-
 let cliURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/agent-clip")
 
 /// The agent-clip CLI with output discarded, or nil if it isn't installed.
@@ -171,7 +162,6 @@ func mutate(ids: Set<Int>, validate: (([StoreLine]) throws -> Void)? = nil,
             if !changed.isEmpty { try saveLines(lines) }
             return changed
         }
-        if !changed.isEmpty { syncHerdr() }
         return changed
     } catch { reportStoreError(error); return [] }
 }
@@ -564,52 +554,109 @@ func wrapWithCD(_ cmd: String, clipCwd: String?, activeDir: String?) -> String {
     return "cd \(shellQuote(clipCwd)) && \(cmd)"
 }
 
-/// Query herdr's Unix socket directly for the focused pane's working directory (no subprocess).
-func herdrFocusedDirectory() -> String? {
-    let sockPath: String
-    if let env = ProcessInfo.processInfo.environment["HERDR_SOCKET_PATH"], !env.isEmpty {
-        sockPath = env
-    } else {
-        let config = ProcessInfo.processInfo.environment["XDG_CONFIG_HOME"].map { URL(fileURLWithPath: $0) }
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config")
-        sockPath = config.appendingPathComponent("herdr/herdr.sock").path
-    }
-    guard FileManager.default.fileExists(atPath: sockPath) else { return nil }
+/// One newline-framed RPC per local connection. Herdr versions that close after a
+/// reply and those that keep connections open both support this exchange.
+func herdrRequest(_ method: String, _ params: Clip = [:]) -> Clip? {
+    dispatchPrecondition(condition: .notOnQueue(.main))
+    let env = ProcessInfo.processInfo.environment
+    let config = env["XDG_CONFIG_HOME"].map { URL(fileURLWithPath: $0) }
+        ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config")
+    let path = env["HERDR_SOCKET_PATH"].flatMap { $0.isEmpty ? nil : $0 } ?? config.appendingPathComponent("herdr/herdr.sock").path
+    var addr = sockaddr_un()
+    guard !path.utf8.contains(0), path.utf8.count < MemoryLayout.size(ofValue: addr.sun_path) else { return nil }
+    addr.sun_family = sa_family_t(AF_UNIX)
+    addr.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+    withUnsafeMutableBytes(of: &addr.sun_path) { $0.copyBytes(from: path.utf8) }
+
     let fd = socket(AF_UNIX, SOCK_STREAM, 0)
     guard fd >= 0 else { return nil }
     defer { close(fd) }
-    var tv = timeval(tv_sec: 0, tv_usec: 200_000)
-    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-
-    var addr = sockaddr_un()
-    addr.sun_family = sa_family_t(AF_UNIX)
-    let pathBytes = Array(sockPath.utf8)
-    let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
-    guard pathBytes.count < maxLen else { return nil }
-    withUnsafeMutableBytes(of: &addr.sun_path) { raw in
-        raw.copyBytes(from: pathBytes)
-        raw[pathBytes.count] = 0
+    var timeout = timeval(tv_sec: 0, tv_usec: 250_000)
+    var one: Int32 = 1
+    guard setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout.size(ofValue: one))) == 0,
+          setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout))) == 0,
+          setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout))) == 0
+    else { return nil }
+    let connected = withUnsafePointer(to: &addr) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) }
     }
-    let connected = withUnsafePointer(to: &addr) { ptr in
-        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-            Darwin.connect(fd, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
+    guard connected == 0,
+          var message = try? JSONSerialization.data(withJSONObject: ["id": "agent-clip", "method": method, "params": params])
+    else { return nil }
+    message.append(10)
+    let sent = message.withUnsafeBytes { bytes -> Bool in
+        var offset = 0
+        while offset < bytes.count {
+            let n = Darwin.write(fd, bytes.baseAddress!.advanced(by: offset), bytes.count - offset)
+            if n < 0 && errno == EINTR { continue }
+            guard n > 0 else { return false }
+            offset += n
         }
+        return true
     }
-    guard connected == 0 else { return nil }
-    let req = "{\"id\":\"agent-clip\",\"method\":\"pane.list\",\"params\":{}}\n"
-    _ = req.withCString { Darwin.write(fd, $0, strlen($0)) }
+    guard sent else { return nil }
     var data = Data()
     var buf = [UInt8](repeating: 0, count: 4096)
-    while true {
+    while data.count < 8 * 1024 * 1024 {
         let n = Darwin.read(fd, &buf, buf.count)
-        if n <= 0 { break }
+        if n < 0 && errno == EINTR { continue }
+        guard n > 0 else { return nil }
+        if let end = buf[..<n].firstIndex(of: 10) {
+            data.append(buf, count: end)
+            guard let reply = (try? JSONSerialization.jsonObject(with: data)) as? Clip,
+                  reply["error"] == nil else { return nil }
+            return reply["result"] as? Clip ?? [:]
+        }
         data.append(buf, count: n)
-        if buf[0..<n].contains(UInt8(ascii: "\n")) { break }
     }
-    guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
-          let result = obj["result"] as? [String: Any],
-          let panes = result["panes"] as? [[String: Any]] else { return nil }
+    return nil
+}
+
+final class HerdrSidebar {
+    private let queue = DispatchQueue(label: "agent-clip.herdr-sidebar", qos: .utility)
+    private var latest: (rows: [ClipRow], sequence: Int64)?
+    private var lastSequence: Int64 = 0
+
+    func submit(_ rows: [ClipRow], sequence: Int64) {
+        queue.async {
+            let scheduled = self.latest != nil
+            self.latest = (rows, sequence)
+            if !scheduled { self.queue.async { self.flush() } }
+        }
+    }
+
+    private func flush() {
+        guard let snapshot = latest else { return }
+        latest = nil
+        guard let panes = herdrRequest("pane.list")?["panes"] as? [Clip] else { return }
+        let groups = GroupIndex(snapshot.rows)
+        var pending: [String: Int] = [:]
+        for row in snapshot.rows where !row.copied && groups.blocker(for: row) == nil {
+            pending[row.project, default: 0] += 1
+        }
+        var spaces: [String: Set<String>] = [:]
+        var projects: [String: String] = [:]
+        for pane in panes {
+            guard let space = pane["workspace_id"] as? String else { continue }
+            if spaces[space] == nil { spaces[space] = [] }
+            if let cwd = (pane["cwd"] as? String) ?? (pane["foreground_cwd"] as? String) {
+                let project = projects[cwd] ?? projectName(forDirectory: cwd)
+                projects[cwd] = project
+                spaces[space]?.insert(project)
+            }
+        }
+        lastSequence = max(snapshot.sequence, lastSequence + 1)
+        for (space, names) in spaces {
+            let count = names.reduce(0) { $0 + (pending[$1] ?? 0) }
+            let token: Any = count > 0 ? "📋 \(count)" as Any : NSNull()
+            _ = herdrRequest("workspace.report_metadata", ["workspace_id": space, "source": "agent-clip",
+                             "tokens": ["clips": token], "seq": lastSequence])
+        }
+    }
+}
+
+func herdrFocusedDirectory() -> String? {
+    guard let panes = herdrRequest("pane.list")?["panes"] as? [Clip] else { return nil }
     let focused = panes.first { ($0["focused"] as? Bool) == true || ($0["is_focused"] as? Bool) == true } ?? panes.first
     return (focused?["foreground_cwd"] as? String) ?? (focused?["cwd"] as? String)
 }
@@ -1115,6 +1162,8 @@ func readyPendingIDs(in rows: [ClipRow]) -> Set<Int> {
 /// can never overwrite that edit's optimistic state.
 final class AppStore {
     private let disk = ClipStore()
+    private let sidebar = HerdrSidebar()
+    private var sidebarDirty = false // accessed only on queue
     let queue = DispatchQueue(label: "agent-clip.store", qos: .userInitiated)
     private var generation = 0
     private var publishedGeneration = -1
@@ -1152,7 +1201,12 @@ final class AppStore {
         let version = generation
         let archived = includedArchived
         queue.async {
+            let sequence = Int64(Date().timeIntervalSince1970 * 1000)
             let changed = self.disk.refresh(includeArchived: archived)
+            if self.sidebarDirty {
+                self.sidebarDirty = false
+                self.sidebar.submit(self.disk.rows, sequence: sequence)
+            }
             let snapshot = self.disk.allRows
             let waiters = loadActiveWaiters()
             let undo = self.persistedUndo
@@ -1187,6 +1241,7 @@ final class AppStore {
         if undo { undoIDs = [] }
         queue.async {
             let written = edit.persist(ids)
+            if !written.isEmpty { self.sidebarDirty = true }
             if case .archive = edit, !written.isEmpty { self.persistedUndo = Set(written.map(clipID)) }
             if undo, !written.isEmpty { self.persistedUndo.subtract(ids) }
         }
