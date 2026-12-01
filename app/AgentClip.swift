@@ -34,6 +34,7 @@ func reportStoreError(_ error: Error) {
 }
 
 func withLock<T>(_ body: () throws -> T) throws -> T {
+    precondition(!Thread.isMainThread)
     try FileManager.default.createDirectory(at: storeDir, withIntermediateDirectories: true,
                                             attributes: [.posixPermissions: 0o700])
     let fd = open(lockURL.path, O_CREAT | O_WRONLY, 0o600)
@@ -63,6 +64,7 @@ struct StoreLine {
 
 /// `match` limits JSON parsing to lines that could be relevant; the rest stay raw.
 func loadLines(parsing match: (String) -> Bool = { _ in true }) throws -> [StoreLine] {
+    precondition(!Thread.isMainThread)
     let data: Data
     do { data = try Data(contentsOf: storeURL) }
     catch let error as NSError where error.domain == NSCocoaErrorDomain && error.code == NSFileReadNoSuchFileError { return [] }
@@ -75,6 +77,7 @@ func loadLines(parsing match: (String) -> Bool = { _ in true }) throws -> [Store
 }
 
 func saveLines(_ lines: [StoreLine]) throws {
+    precondition(!Thread.isMainThread)
     var text = ""
     text.reserveCapacity(lines.reduce(0) { $0 + $1.raw.utf8.count + 1 })
     for l in lines { text += l.raw; text += "\n" }
@@ -125,6 +128,7 @@ let cliURL = FileManager.default.homeDirectoryForCurrentUser.appendingPathCompon
 
 /// The agent-clip CLI with output discarded, or nil if it isn't installed.
 func cliProcess(_ args: [String]) -> Process? {
+    precondition(!Thread.isMainThread)
     guard FileManager.default.isExecutableFile(atPath: cliURL.path) else { return nil }
     let p = Process()
     p.executableURL = cliURL
@@ -198,6 +202,7 @@ final class ClipStore {
 
     @discardableResult
     func refresh(includeArchived: Bool = false) -> Bool {
+        precondition(!Thread.isMainThread)
         var st = stat()
         let now = stat(storeURL.path, &st) == 0
             ? [Int(st.st_ino), Int(st.st_size), st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec] : []
@@ -245,10 +250,6 @@ final class ClipStore {
         return true
     }
 
-    func loadAllRows() -> [ClipRow] {
-        refresh(includeArchived: true)
-        return allRows
-    }
 }
 
 /// Watches the store directory (atomic renames), waiters directory, and the file itself (appends)
@@ -269,6 +270,7 @@ final class StoreWatcher {
     }
 
     private func start() {
+        precondition(!Thread.isMainThread)
         try? FileManager.default.createDirectory(at: storeDir, withIntermediateDirectories: true)
         dirSource = watch(storeDir.path, [.write]) { [weak self] in self?.changed() }
         watchWaitersIfNeeded()
@@ -313,6 +315,7 @@ final class StoreWatcher {
     }
 
     private func changed() {
+        dispatchPrecondition(condition: .onQueue(queue))
         guard !scheduled else { return }
         scheduled = true
         // Coalesce the burst of events one write produces within one queue turn.
@@ -339,6 +342,7 @@ struct WaiterInfo: Equatable {
 }
 
 func loadActiveWaiters() -> [Int: WaiterInfo] {
+    precondition(!Thread.isMainThread)
     var out: [Int: WaiterInfo] = [:]
     guard let files = try? FileManager.default.contentsOfDirectory(at: waitersDir, includingPropertiesForKeys: nil) else {
         return out
@@ -494,6 +498,7 @@ func displayCommand(_ cmd: String) -> String {
 }
 
 func realPath(_ path: String) -> String {
+    precondition(!Thread.isMainThread)
     guard !path.isEmpty else { return "" }
     if let r = realpath(path, nil) {
         defer { free(r) }
@@ -504,6 +509,7 @@ func realPath(_ path: String) -> String {
 
 /// What `git rev-parse --git-common-dir` prints, read straight from .git (no git process).
 func gitCommonDir(from dir: String) -> String? {
+    precondition(!Thread.isMainThread)
     let fm = FileManager.default
     var url = URL(fileURLWithPath: dir)
     while true {
@@ -738,6 +744,7 @@ struct TerminalEvents {
 
 /// Working directory of the innermost shell on a tty, via libproc (no ps/lsof processes).
 func shellDirectory(onTTY tty: String) -> String? {
+    precondition(!Thread.isMainThread)
     var st = stat()
     guard stat(tty, &st) == 0 else { return nil }
     var pids = [pid_t](repeating: 0, count: 256)
@@ -769,6 +776,7 @@ func bsdInfo(_ pid: pid_t) -> proc_bsdinfo? {
 
 /// The app showing a tty: walks up from a process on it to the first regular app (shell → login → app).
 func hostApp(ofTTY tty: String) -> NSRunningApplication? {
+    precondition(!Thread.isMainThread)
     var st = stat()
     guard stat(tty, &st) == 0 else { return nil }
     var pids = [pid_t](repeating: 0, count: 256)
@@ -1158,9 +1166,19 @@ func readyPendingIDs(in rows: [ClipRow]) -> Set<Int> {
     return Set(rows.filter { !$0.copied && index.blocker(for: $0) == nil }.map(\.id))
 }
 
+func writeClipboardText(_ text: String, to pasteboard: NSPasteboard) -> Bool {
+    pasteboard.clearContents()
+    return pasteboard.setString(text, forType: .string)
+}
+
 /// Main-thread snapshot and ordered writer. A snapshot started before a newer edit
 /// can never overwrite that edit's optimistic state.
 final class AppStore {
+    private let writeClipboard: (String) -> Bool
+    init(writeClipboard: @escaping (String) -> Bool = { writeClipboardText($0, to: .general) }) {
+        self.writeClipboard = writeClipboard
+    }
+
     private let disk = ClipStore()
     private let sidebar = HerdrSidebar()
     private var sidebarDirty = false // accessed only on queue
@@ -1249,11 +1267,12 @@ final class AppStore {
         refresh()
     }
 
+    func row(for id: Int) -> ClipRow? { byID[id] }
+
     func undoArchive() { perform(.restore, ids: undoIDs, undo: true) }
 
     @discardableResult
-    func copy(_ id: Int, withCD: Bool = false, activeDir: String? = nil,
-              pasteboard: NSPasteboard = .general) -> String? {
+    func copy(_ id: Int, withCD: Bool = false, activeDir: String? = nil) -> String? {
         guard let row = byID[id], row.record["cmd"] is String,
               row.expiration > Date().timeIntervalSince1970 else {
             reportStoreError(StoreError(message: "Clip #\(id) is unavailable or expired."))
@@ -1265,8 +1284,7 @@ final class AppStore {
         }
         let payload = withCD && row.canonicalCWD != activeDir
             ? wrapWithCD(row.cmd, clipCwd: row.cwd, activeDir: nil) : row.cmd
-        pasteboard.clearContents()
-        guard pasteboard.setString(payload, forType: .string) else {
+        guard writeClipboard(payload) else {
             reportStoreError(StoreError(message: "Could not write the command to the clipboard."))
             return nil
         }
@@ -2411,7 +2429,11 @@ final class CopyMenuRow: NSView {
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let menu = NSMenu()
-    let store = AppStore()
+    let store: AppStore
+    init(store: AppStore = AppStore()) {
+        self.store = store
+        super.init()
+    }
     /// Built on first use so the SwiftUI picker costs nothing until it is opened.
     lazy var picker: PickerController = {
         let p = PickerController(store: store)
@@ -2463,13 +2485,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// Toast click: copy (or open preview if destructive), then bring forward the session that queued the clip.
     func toastCopy(_ id: Int, withCD: Bool = false) {
-        if let row = store.rows.first(where: { $0.id == id }), row.risk == .danger, toast.model.style == .pending {
+        if let row = store.row(for: id), row.risk == .danger, toast.model.style == .pending {
             openPreview(id: id)
             return
         }
         guard let cmd = store.copy(id, withCD: withCD, activeDir: activeDirectory) else { return }
         confirmCopy(id, cmd)
-        if jumpEnabled, let row = store.rows.first(where: { $0.id == id }),
+        if jumpEnabled, let row = store.row(for: id),
            (row.herdrPane != nil || row.hcTerminal != nil || row.tty != nil) {
             jumpToOrigin(row)
         } else if !pickerLoaded || !picker.isKey {
@@ -2613,7 +2635,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         activeWaiters = store.waiters
         let newWaiters = Set(activeWaiters.keys)
         // Compute readiness once per store change rather than rebuilding GroupIndex multiple times.
-        let pending = readyPendingIDs(in: rows)
+        let pending = Set(rows.lazy.filter { !$0.copied && self.store.groups.blocker(for: $0) == nil }.map(\.id))
         if pickerLoaded, picker.isVisible {
             picker.reload()
         }
@@ -2656,7 +2678,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         toastIndex = max(0, min(toastIndex, toastQueue.count - 1))
         let id = toastQueue[toastIndex]
-        guard let row = store.rows.first(where: { $0.id == id }) else {
+        guard let row = store.row(for: id) else {
             toastQueue.remove(at: toastIndex)
             showNextToast()
             return
@@ -2677,14 +2699,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func confirmCopy(_ id: Int, _ cmd: String) {
-        let row = store.rows.first { $0.id == id }
+        let row = store.row(for: id)
         let project = row.map { " · \($0.project)" } ?? ""
         toastQueue.removeAll { $0 == id }
         toastIndex = min(toastIndex, max(toastQueue.count - 1, 0))
         let waiterLabel = activeWaiters[id]?.label
         let extended = waiterLabel != nil || row?.group != nil
         let next = toastQueue.isEmpty ? "Click to copy again  ·  mark Done or Failed above" : "Click to copy again  ·  next clip in a moment"
-        toast.show(.copied, title: "Copied #\(id)\(project)", cmd: cmd, note: row?.toastNote ?? "",
+        toast.show(.copied, title: "Copied #\(id)\(project)", cmd: cmd, displayCmd: row.flatMap { $0.cmd.utf8.elementsEqual(cmd.utf8) ? $0.displayCmd : nil }, note: row?.toastNote ?? "",
                    footer: next, activeID: id, waiterLabel: waiterLabel, extendedHold: extended) { [weak self] in
             self?.toastCopy(id)
         }

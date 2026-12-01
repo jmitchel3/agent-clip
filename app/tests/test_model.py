@@ -22,6 +22,7 @@ func row(_ id: Int, _ state: String = "queued", cwd: String = "/tmp/repo", group
     return ClipRow(data)
 }
 
+func checkModelAndDisk() throws {
 let model = PickerModel()
 model.load([row(3), row(2), row(1)])
 model.selection = 1
@@ -221,6 +222,15 @@ check(storeError != nil, "Read failure not surfaced")
 var isDirectory: ObjCBool = false
 check(FileManager.default.fileExists(atPath: storeURL.path, isDirectory: &isDirectory) && isDirectory.boolValue,
       "Read failure overwrote the store")
+}
+
+let checked = DispatchSemaphore(value: 0)
+DispatchQueue.global().async {
+    try! checkModelAndDisk()
+    checked.signal()
+}
+checked.wait()
+
 // Exercise the same asynchronous store used by the menu, picker and toast.
 try FileManager.default.removeItem(at: storeURL)
 try "{\"id\":1,\"cmd\":\"echo snapshot\"}\n".write(to: storeURL, atomically: true, encoding: .utf8)
@@ -247,7 +257,7 @@ uiStore.perform(.status("failed"), ids: [1])
 uiStore.perform(.status("queued"), ids: [1])
 uiStore.perform(.status("succeeded"), ids: [1])
 uiStore.queue.sync {}
-let finalRecord = try loadLines().first!.clip!
+let finalRecord = try JSONSerialization.jsonObject(with: Data(contentsOf: storeURL)) as! Clip
 check(clipStatus(finalRecord) == "succeeded" && finalRecord["revision"] as? Int == 1, "Rapid edits reordered")
 check((finalRecord["history"] as? [Clip])?.compactMap { $0["action"] as? String } ==
     ["archive", "restore", "failed", "requeue", "succeeded"], "Queued writes lost or duplicated")
