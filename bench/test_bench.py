@@ -16,6 +16,8 @@ if str(BENCH_DIR) not in sys.path:
 
 import store_fixture  # noqa: E402
 import cli_bench  # noqa: E402
+import app_bench  # noqa: E402
+import run as bench_run  # noqa: E402
 
 
 class TestStoreFixtureAndStats(unittest.TestCase):
@@ -122,6 +124,111 @@ class TestStoreFixtureAndStats(unittest.TestCase):
             self.assertGreater(stats["median_ms"], 0.0)
             self.assertGreaterEqual(stats["p95_ms"], stats["median_ms"])
             self.assertGreater(stats["rss_median_kb"], 0.0)
+
+
+class TestAppBenchAndRunner(unittest.TestCase):
+    def test_static_link_osa_detector_positive_and_negative(self) -> None:
+        clean_otool = """
+/tmp/AgentClipBench:
+\t/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit (compatibility version 45.0.0)
+\t/System/Library/Frameworks/Carbon.framework/Versions/A/Carbon (compatibility version 2.0.0)
+\t/System/Library/Frameworks/SwiftUI.framework/Versions/A/SwiftUI (compatibility version 1.0.0)
+"""
+        self.assertEqual(app_bench.find_linked_osa_libraries(clean_otool), [])
+
+        dirty_otool = clean_otool + "\t/System/Library/Frameworks/OSAKit.framework/Versions/A/OSAKit (compatibility version 1.0.0)\n"
+        self.assertEqual(
+            app_bench.find_linked_osa_libraries(dirty_otool),
+            ["/System/Library/Frameworks/OSAKit.framework/Versions/A/OSAKit"],
+        )
+
+    def test_runtime_osa_detector_catches_applescript_components(self) -> None:
+        clean_images = [
+            "/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit",
+            "/System/Library/Frameworks/Carbon.framework/Versions/A/Frameworks/OpenScripting.framework/Versions/A/OpenScripting",
+            "/System/Library/Frameworks/SwiftUI.framework/Versions/A/SwiftUI",
+        ]
+        self.assertEqual(app_bench.find_runtime_osa_images(clean_images), [])
+
+        leaked_images = clean_images + [
+            "/System/Library/Components/AppleScript.component/Contents/MacOS/AppleScript",
+            "/System/Library/Frameworks/AppleScriptObjC.framework/Versions/A/AppleScriptObjC",
+            "/System/Library/ScriptingAdditions/StandardAdditions.osax/Contents/MacOS/StandardAdditions",
+        ]
+        found = app_bench.find_runtime_osa_images(leaked_images)
+        self.assertEqual(len(found), 3)
+        self.assertIn(
+            "/System/Library/Components/AppleScript.component/Contents/MacOS/AppleScript",
+            found,
+        )
+
+    def test_render_markdown_includes_cli_and_app_sections(self) -> None:
+        sample_report = {
+            "schema_version": 1,
+            "environment": {
+                "timestamp_utc": "2026-12-01T00:00:00Z",
+                "os": "macOS 26.0",
+                "machine": "arm64",
+                "cpu": "Apple M3",
+                "logical_cpus": 8,
+                "memory_gb": 16.0,
+                "rustc": "rustc 1.85.0",
+                "swift": "Apple Swift version 6.0",
+                "python": "3.14.0",
+                "git_head": "abc1234",
+                "git_dirty": False,
+            },
+            "config": {"sizes": [200], "iterations": 5, "warmup": 1, "archived_ratio": 0.95},
+            "home_store_untouched": True,
+            "cli": {
+                "stores": {
+                    "200": {
+                        "total_clips": 200,
+                        "kb": 140.0,
+                        "operations": {
+                            "add": {"median_ms": 4.5, "p95_ms": 5.2, "mean_ms": 4.6, "rss_median_mb": 2.5, "rss_max_mb": 2.6}
+                        },
+                    }
+                }
+            },
+            "app": {
+                "link_audit": {"binary_bytes": 512000, "linked_osa_libraries": [], "static_link_osa_absent": True},
+                "stores": {
+                    "200": {
+                        "total_clips": 200,
+                        "kb": 140.0,
+                        "active_clips": 10,
+                        "clip_store_refresh_dirty": {"median_ms": 0.8, "p95_ms": 1.1},
+                        "clip_store_refresh_unchanged": {"median_ms": 0.01, "p95_ms": 0.02},
+                        "picker_model_load": {"median_ms": 0.2, "p95_ms": 0.3},
+                        "memory": {"phys_footprint_mb": 8.0, "resident_size_mb": 18.0},
+                    }
+                },
+                "lifecycle_store_size": 200,
+                "lifecycle": {
+                    "frontmost_app": "dev.herdr.app",
+                    "active_rows": 10,
+                    "idle": {
+                        "loaded_image_count": 620,
+                        "osa_images": [],
+                        "osa_absent": True,
+                        "memory": {"phys_footprint_mb": 12.0, "resident_size_mb": 34.0},
+                    },
+                    "picker_open": {
+                        "loaded_image_count": 1030,
+                        "osa_images": [],
+                        "osa_absent": True,
+                        "memory": {"phys_footprint_mb": 24.0, "resident_size_mb": 58.0},
+                        "picker_visible": True,
+                        "open_latency_ms": 18.5,
+                    },
+                },
+            },
+        }
+        md = bench_run.render_markdown(sample_report)
+        self.assertIn("CLI Latency & Peak RSS", md)
+        self.assertIn("Agent Clip.app Store Refresh", md)
+        self.assertIn("None (PASS)", md)
 
 
 if __name__ == "__main__":
