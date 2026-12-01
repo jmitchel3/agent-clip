@@ -101,6 +101,13 @@ check(readyPendingIDs(in: steps) == [1],
       "Ready pending IDs must exclude blocked group steps")
 
 // Top-level archived detection must never be fooled by nested history or command text.
+let archiveCases = ClipStore()
+func isArchivedLine(_ raw: String) -> Bool {
+    try! FileManager.default.createDirectory(at: storeDir, withIntermediateDirectories: true)
+    try! raw.write(to: storeURL, atomically: true, encoding: .utf8)
+    archiveCases.refresh(includeArchived: true)
+    return archiveCases.allRows.first?.archived ?? false
+}
 check(isArchivedLine("{\"id\":1,\"archived\":true}"), "Top-level archived line not detected")
 check(!isArchivedLine("{\"id\":1,\"archived\":false,\"history\":[{\"action\":\"restore\",\"archived\":true}]}"),
       "Nested history archived:true hid restored clip")
@@ -115,7 +122,7 @@ check(!isArchivedLine("{\"id\":1,\"archived\":true"), "Malformed JSON falsely tr
 try FileManager.default.createDirectory(at: storeDir, withIntermediateDirectories: true)
 try "{\"id\":1,\"cmd\":\"true\",\"status\":\"copied\",\"copies\":[123],\"history\":{\"legacy\":true}}\nnot json\n"
     .write(to: storeURL, atomically: false, encoding: .utf8)
-setClipStatus(id: 1, state: "failed")
+ClipEdit.status("failed").persist([1])
 let failed = try loadLines().first!.clip!
 check(clipStatus(failed) == "failed", "Failed status not persisted")
 check((failed["exit_code"] as? Int) == 1, "Failed result missing exit code")
@@ -123,7 +130,7 @@ let failureHistory = failed["history"] as! [Clip]
 check((failureHistory.first?["legacy"] as? Bool) == true, "Malformed history was erased")
 check((failureHistory.last?["exit_code"] as? Int) == 1, "Failure history lost exit code")
 
-setClipStatus(id: 1, state: "queued")
+ClipEdit.status("queued").persist([1])
 let requeued = try loadLines().first!.clip!
 check(clipStatus(requeued) == "queued" && copyCount(requeued) == 1, "Requeue erased copy history")
 check((requeued["revision"] as? Int) == 1, "Requeue did not advance revision")
@@ -134,17 +141,17 @@ check((retry["exit_code"] as? Int) == 1 && retry["completed_at"] is NSNumber,
 check((retry["from"] as? String) == "failed" && (retry["to"] as? String) == "queued",
       "Requeue transition missing")
 
-setClipStatus(id: 1, state: "succeeded")
+ClipEdit.status("succeeded").persist([1])
 let succeeded = try loadLines().first!.clip!
 check(clipStatus(succeeded) == "succeeded" && (succeeded["exit_code"] as? Int) == 0,
       "Success not persisted")
 check((succeeded["revision"] as? Int) == 1, "Completion changed revision")
 let historyBeforeDup = (succeeded["history"] as! [Any]).count
-setClipStatus(id: 1, state: "succeeded")
+ClipEdit.status("succeeded").persist([1])
 check((try loadLines().first!.clip!["history"] as! [Any]).count == historyBeforeDup,
       "Duplicate outcome appended redundant history")
-archiveClips([1])
-check(lastArchiveIDs == [1], "Archive cannot be undone")
+let archivedIDs = Set(ClipEdit.archive.persist([1]).map(clipID))
+check(archivedIDs == [1], "Archive cannot be undone")
 let clipStore = ClipStore()
 clipStore.refresh()
 check(clipStore.rows.isEmpty, "Archived clip remained visible in ClipStore")
@@ -152,17 +159,17 @@ var archivedError: String?
 do { try validateClipCopy(id: 1, lines: loadLines()) }
 catch { archivedError = error.localizedDescription }
 check(archivedError != nil, "Archived clip passed copy validation")
-undoArchive()
+ClipEdit.restore.persist(archivedIDs)
 let restored = try loadLines().first!.clip!
 check((restored["archived"] as? Bool) == false && clipStatus(restored) == "succeeded",
       "Undo must restore visibility without changing completion")
 clipStore.refresh()
 check(clipStore.rows.map(\.id) == [1],
       "Restored clip with history archived:true must reappear in ClipStore")
-setClipStatus(id: 1, state: "queued")
+ClipEdit.status("queued").persist([1])
 let revBeforeNoop = (try loadLines().first!.clip!["revision"] as? Int) ?? -1
 let histBeforeNoop = (try loadLines().first!.clip!["history"] as! [Any]).count
-setClipStatus(id: 1, state: "queued")
+ClipEdit.status("queued").persist([1])
 let afterNoop = try loadLines().first!.clip!
 check((afterNoop["revision"] as? Int) == revBeforeNoop && (afterNoop["history"] as! [Any]).count == histBeforeNoop,
       "No-op requeue bumped revision or appended history")
@@ -173,7 +180,7 @@ onStoreError = { storeError = $0 }
 let before = try Data(contentsOf: storeURL)
 let held = open(lockURL.path, O_CREAT | O_WRONLY, 0o644)
 check(flock(held, LOCK_EX | LOCK_NB) == 0, "Could not lock test store")
-setClipStatus(id: 1, state: "failed")
+ClipEdit.status("failed").persist([1])
 check(storeError != nil, "Lock failure not surfaced")
 check(try Data(contentsOf: storeURL) == before, "Wrote through failed lock")
 // A brief contention (like a 3ms CLI write) should succeed via retry.
@@ -182,7 +189,7 @@ DispatchQueue.global().asyncAfter(deadline: .now() + 0.03) {
     flock(held, LOCK_UN)
     close(held)
 }
-setClipStatus(id: 1, state: "failed")
+ClipEdit.status("failed").persist([1])
 let recovered = try loadLines().first!.clip!
 check(storeError == nil && clipStatus(recovered) == "failed",
       "Brief lock contention should recover via retry")
@@ -206,11 +213,42 @@ print("Incremental row identity, canonical cwd, replacement and removal passed")
 try FileManager.default.removeItem(at: storeURL)
 try FileManager.default.createDirectory(at: storeURL, withIntermediateDirectories: false)
 storeError = nil
-setClipStatus(id: 1, state: "failed")
+ClipEdit.status("failed").persist([1])
 check(storeError != nil, "Read failure not surfaced")
 var isDirectory: ObjCBool = false
 check(FileManager.default.fileExists(atPath: storeURL.path, isDirectory: &isDirectory) && isDirectory.boolValue,
       "Read failure overwrote the store")
+// Exercise the same asynchronous store used by the menu, picker and toast.
+try FileManager.default.removeItem(at: storeURL)
+try "{\"id\":1,\"cmd\":\"echo snapshot\"}\n".write(to: storeURL, atomically: true, encoding: .utf8)
+func pump(until ready: () -> Bool) {
+    let deadline = Date().addingTimeInterval(4)
+    while !ready() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.002)) }
+    check(ready(), "Timed out waiting for store publication")
+}
+let uiStore = AppStore()
+uiStore.refresh()
+pump { uiStore.rows.first?.id == 1 }
+let busy = open(lockURL.path, O_WRONLY)
+check(flock(busy, LOCK_EX | LOCK_NB) == 0, "Lock test setup")
+onStoreError = { _ in }
+uiStore.perform(.status("failed"), ids: [1])
+check(uiStore.rows.first?.status == "failed", "Optimistic failure missing")
+pump { uiStore.rows.first?.status == "queued" }
+flock(busy, LOCK_UN)
+close(busy)
+uiStore.perform(.archive, ids: [1])
+check(uiStore.rows.isEmpty && uiStore.undoIDs == [1], "Optimistic archive missing")
+uiStore.undoArchive()
+uiStore.perform(.status("failed"), ids: [1])
+uiStore.perform(.status("queued"), ids: [1])
+uiStore.perform(.status("succeeded"), ids: [1])
+uiStore.queue.sync {}
+let finalRecord = try loadLines().first!.clip!
+check(clipStatus(finalRecord) == "succeeded" && finalRecord["revision"] as? Int == 1, "Rapid edits reordered")
+check((finalRecord["history"] as? [Clip])?.compactMap { $0["action"] as? String } ==
+    ["archive", "restore", "failed", "requeue", "succeeded"], "Queued writes lost or duplicated")
+print("Optimistic status and archive, rollback under lock, undo and ordered durable writes passed")
 print("Swift model and store regression checks passed")
 '''
 
