@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Run the real Swift model/store code with a temporary store, without opening the app."""
 
+import json
 import os
+import socketserver
+import threading
 from pathlib import Path
 import subprocess
 import tempfile
@@ -263,8 +266,49 @@ try file.write(contentsOf: Data("{\"id\":3}\n".utf8))
 try file.close()
 pump { notifications > afterRename }
 print("Watcher delivered atomic replacement and append in \(Double(DispatchTime.now().uptimeNanoseconds - eventStart) / 1e6) ms total")
+// Exercise the production write -> snapshot -> Unix socket path. The fake peer
+// acknowledges a unique final token only when both workspaces were reported.
+let sidebarRecords = """
+{"id":1,"project":"alpha","group":"g","cmd":"first"}
+{"id":2,"project":"alpha","group":"g","cmd":"blocked"}
+{"id":3,"project":"beta","cmd":"independent"}
+{"id":4,"project":"alpha","archived":true}
+{"id":5,"project":"empty","cmd":"archive me"}
+"""
+try sidebarRecords.write(to: storeURL, atomically: true, encoding: .utf8)
+let sidebarStore = AppStore()
+sidebarStore.refresh()
+pump { sidebarStore.rows.count == 4 }
+sidebarStore.perform(.archive, ids: [5])
+let ack = storeDir.deletingLastPathComponent().appendingPathComponent("sidebar-ok")
+pump { FileManager.default.fileExists(atPath: ack.path) }
+print("Unix socket peer verified pane.list, grouped readiness, per-space project deduplication, null token and metadata sequence")
 print("Swift model and store regression checks passed")
 '''
+
+
+class HerdrPeer(socketserver.StreamRequestHandler):
+    def handle(self):
+        request = json.loads(self.rfile.readline())
+        assert request["id"] == "agent-clip"
+        if request["method"] == "pane.list":
+            panes = [
+                {"workspace_id": "active", "cwd": "/tmp/alpha"},
+                {"workspace_id": "active", "cwd": "/tmp/alpha"},
+                {"workspace_id": "active", "foreground_cwd": "/tmp/beta"},
+                {"workspace_id": "empty", "cwd": "/tmp/empty"},
+            ]
+            result = {"panes": panes}
+        else:
+            assert request["method"] == "workspace.report_metadata"
+            params = request["params"]
+            assert params["source"] == "agent-clip" and params["seq"] > 0
+            reports = self.server.reports.setdefault(params["seq"], {})
+            reports[params["workspace_id"]] = params["tokens"]["clips"]
+            if reports == {"active": "📋 2", "empty": None}:
+                self.server.ack.touch()
+            result = {}
+        self.wfile.write(json.dumps({"result": result}).encode() + b"\n")
 
 
 def main():
@@ -276,11 +320,24 @@ def main():
         harness = root / "checks.swift"
         harness.write_text(source + CHECKS)
         env = dict(os.environ, AGENT_CLIP_DIR=str(root / "store"), XDG_CONFIG_HOME=str(root / "config"))
-        subprocess.run(
-            ["swift", "-module-cache-path", str(root / "module-cache"), str(harness)],
-            env=env,
-            check=True,
-        )
+        # Darwin limits sockaddr_un paths to 103 bytes; some users have long TMPDIRs.
+        with tempfile.TemporaryDirectory(dir="/tmp", prefix="ac-rpc-") as socket_dir:
+            sock = str(Path(socket_dir) / "peer.sock")
+            env["HERDR_SOCKET_PATH"] = sock
+            with socketserver.UnixStreamServer(sock, HerdrPeer) as peer:
+                peer.reports = {}
+                peer.ack = root / "sidebar-ok"
+                thread = threading.Thread(target=peer.serve_forever, daemon=True)
+                thread.start()
+                try:
+                    subprocess.run(
+                        ["swift", "-module-cache-path", str(root / "module-cache"), str(harness)],
+                        env=env,
+                        check=True,
+                    )
+                finally:
+                    peer.shutdown()
+                    thread.join()
 
 
 if __name__ == "__main__":
