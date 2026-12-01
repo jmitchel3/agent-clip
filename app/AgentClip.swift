@@ -2329,6 +2329,83 @@ final class ToastController {
     }
 }
 
+/// AppKit delays a standard menu item's target action while flashing the selection.
+/// Receive the mouse release in the row so the pasteboard is available immediately.
+/// The menu item keeps its ordinary target and action for keyboard and accessibility use.
+final class CopyMenuRow: NSView {
+    private weak var item: NSMenuItem?
+    private let copyItem: (NSMenuItem) -> Void
+    private let titleFont = NSFont.menuFont(ofSize: 0)
+    private let detailFont = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
+    private let detail: String
+    private var hovering = false
+
+    init(item: NSMenuItem, copy: @escaping (NSMenuItem) -> Void) {
+        self.copyItem = copy
+        self.item = item
+        if #available(macOS 14.4, *) { detail = item.subtitle ?? "" } else { detail = "" }
+        let titleWidth = (item.title as NSString).size(withAttributes: [.font: titleFont]).width
+        let detailWidth = (detail as NSString).size(withAttributes: [.font: detailFont]).width
+        let width = min(600, ceil(max(titleWidth, detailWidth)) + 40)
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: detail.isEmpty ? 23 : 38))
+        autoresizingMask = [.width]
+        toolTip = item.toolTip
+        setAccessibilityElement(true)
+        setAccessibilityRole(.menuItem)
+        setAccessibilityLabel(item.title)
+        setAccessibilityHelp(item.toolTip)
+        setAccessibilityEnabled(item.isEnabled)
+    }
+
+    required init?(coder: NSCoder) { nil }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.inVisibleRect, .activeAlways, .mouseEnteredAndExited],
+                                       owner: self, userInfo: nil))
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovering = true; needsDisplay = true }
+    override func mouseExited(with event: NSEvent) { hovering = false; needsDisplay = true }
+    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); hovering = false }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let item else { return }
+        let selected = item.isEnabled && (hovering || item.isHighlighted)
+        if selected {
+            NSColor.selectedContentBackgroundColor.setFill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 4, dy: 1), xRadius: 4, yRadius: 4).fill()
+        }
+        let color: NSColor = selected ? .selectedMenuItemTextColor : item.isEnabled ? .labelColor : .disabledControlTextColor
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineBreakMode = .byTruncatingTail
+        let title: [NSAttributedString.Key: Any] = [.font: titleFont, .foregroundColor: color, .paragraphStyle: paragraph]
+        let y = bounds.height - 20
+        (item.title as NSString).draw(in: NSRect(x: 23, y: y, width: bounds.width - 33, height: 18), withAttributes: title)
+        if item.state == .on { ("✓" as NSString).draw(at: NSPoint(x: 6, y: y), withAttributes: title) }
+        if !detail.isEmpty {
+            let secondary: NSColor = selected ? color : item.isEnabled ? .secondaryLabelColor : .disabledControlTextColor
+            (detail as NSString).draw(in: NSRect(x: 23, y: 2, width: bounds.width - 33, height: 16),
+                                      withAttributes: [.font: detailFont, .foregroundColor: secondary, .paragraphStyle: paragraph])
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {
+        if bounds.contains(convert(event.locationInWindow, from: nil)) { _ = press() }
+    }
+    override func accessibilityPerformPress() -> Bool { press() }
+
+    private func press() -> Bool {
+        guard let item, item.isEnabled else { return false }
+        let menu = item.menu
+        copyItem(item)
+        menu?.cancelTrackingWithoutAnimation()
+        return true
+    }
+}
+
 // MARK: - App
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -2722,6 +2799,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     .joined(separator: " · ")
             }
             item.toolTip = (note.isEmpty ? "" : note + "\n\n") + cmd + "\n\nQueued " + when
+            item.view = CopyMenuRow(item: item) { [weak self] in self?.copyMenuClip($0) }
             menu.addItem(item)
 
             let alt = NSMenuItem(title: "Archive: " + preview(cmd), action: #selector(archiveClip(_:)), keyEquivalent: "")
