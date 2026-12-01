@@ -193,6 +193,17 @@ def main(argv: list[str] | None = None) -> int:
     after_home = snapshot_home_store()
     assert_home_store_untouched(before_home, after_home)
 
+    if cli_report is not None:
+        try:
+            cli_report["cli_binary"] = str(Path(cli_report["cli_binary"]).relative_to(repo_root))
+        except ValueError:
+            pass
+    if app_report is not None:
+        try:
+            app_report["app_source"] = str(Path(app_report["app_source"]).relative_to(repo_root))
+        except ValueError:
+            pass
+
     report = {
         "schema_version": 1,
         "environment": collect_environment(repo_root),
