@@ -200,105 +200,73 @@ func recordEvent(_ c: inout Clip, action: String, from: String? = nil, details: 
 /// Inspects only the top-level `"archived"` JSON field so nested history entries like
 /// `{"action":"restore","archived":true}` never hide restored, requeued, or replaced clips.
 func isArchivedLine(_ raw: String) -> Bool {
-    let bytes = Array(raw.utf8)
-    let n = bytes.count
-    var i = 0
-    func skipWS() {
-        while i < n && (bytes[i] == 0x20 || bytes[i] == 0x09 || bytes[i] == 0x0A || bytes[i] == 0x0D) { i += 1 }
-    }
-    skipWS()
-    guard i < n && bytes[i] == 0x7B else { return false }
-    i += 1
-    var depth = 1
-    var archived: Bool? = nil
-    let keyBytes = Array("archived".utf8)
-    let trueBytes = Array("true".utf8)
-    let falseBytes = Array("false".utf8)
-    func isDelim(_ idx: Int) -> Bool {
-        idx == n || bytes[idx] == 0x2C || bytes[idx] == 0x7D || bytes[idx] == 0x20 || bytes[idx] == 0x09 || bytes[idx] == 0x0A || bytes[idx] == 0x0D
-    }
-    while i < n && depth > 0 {
-        let b = bytes[i]
-        if b == 0x22 {
-            let start = i + 1
-            i += 1
-            var escaped = false
-            while i < n {
-                let c = bytes[i]
-                if escaped { escaped = false }
-                else if c == 0x5C { escaped = true }
-                else if c == 0x22 { break }
-                i += 1
-            }
-            guard i < n else { return false }
-            let end = i
-            i += 1
-            if depth == 1 {
-                let saved = i
-                skipWS()
-                if i < n && bytes[i] == 0x3A {
-                    i += 1
-                    skipWS()
-                    if end - start == keyBytes.count && bytes[start..<end].elementsEqual(keyBytes) {
-                        if i + trueBytes.count <= n && bytes[i..<(i + trueBytes.count)].elementsEqual(trueBytes) && isDelim(i + trueBytes.count) {
-                            archived = true
-                            i += trueBytes.count
-                        } else if i + falseBytes.count <= n && bytes[i..<(i + falseBytes.count)].elementsEqual(falseBytes) && isDelim(i + falseBytes.count) {
-                            archived = false
-                            i += falseBytes.count
-                        }
-                    }
-                } else {
-                    i = saved
-                }
-            }
-        } else if b == 0x7B || b == 0x5B {
-            depth += 1
-            i += 1
-        } else if b == 0x7D || b == 0x5D {
-            depth -= 1
-            i += 1
-        } else {
-            i += 1
-        }
-    }
-    return depth == 0 && archived == true
+    let object = (try? JSONSerialization.jsonObject(with: Data(raw.utf8))) as? Clip
+    return object?["archived"] as? Bool == true
 }
 
-/// In-memory view of the non-archived clips, reparsed only when the file actually changes.
+/// Reuse a row only for byte-identical JSON, including legacy records without revision metadata.
 final class ClipStore {
     private(set) var rows: [ClipRow] = []
-    private var stamp: [Int] = []
+    private(set) var allRows: [ClipRow] = []
+    private var stamp: [Int]?
+    private var includedArchived = false
+    private var archivedLines: Set<Data> = []
+    private var cache: [Data: ClipRow] = [:]
+    private var paths: [String: String] = [:]
+    private var nextExpiry = Double.infinity
 
-    /// Returns true if the file changed since the last call.
     @discardableResult
-    func refresh() -> Bool {
+    func refresh(includeArchived: Bool = false) -> Bool {
         var st = stat()
         let now = stat(storeURL.path, &st) == 0
             ? [Int(st.st_ino), Int(st.st_size), st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec] : []
-        guard now != stamp else { return false }
-        let lines: [StoreLine]
-        do { lines = try loadLines { !isArchivedLine($0) } }
+        let time = Date().timeIntervalSince1970
+        guard now != stamp || includeArchived != includedArchived || time >= nextExpiry else { return false }
+        let data: Data
+        do { data = try Data(contentsOf: storeURL) }
+        catch let e as NSError where e.domain == NSCocoaErrorDomain && e.code == NSFileReadNoSuchFileError { data = Data() }
         catch { reportStoreError(error); return false }
-        stamp = now
-        rows = lines.compactMap { line in
-            guard let c = line.clip, (c["archived"] as? Bool) != true, clipID(c) >= 0 else { return nil }
-            return ClipRow(c)
+        var live: [Data: ClipRow] = [:]
+        var ordered: [ClipRow] = []
+        var archived: Set<Data> = []
+        var usedPaths: [String: String] = [:]
+        var expiry = Double.infinity
+        for bytes in data.split(separator: UInt8(ascii: "\n")) {
+            if !includeArchived && archivedLines.contains(bytes) { archived.insert(bytes); continue }
+            let row: ClipRow
+            if let hit = cache[bytes], hit.expiration > time || hit.expired {
+                row = hit
+            } else {
+                guard let c = (try? JSONSerialization.jsonObject(with: bytes)) as? Clip,
+                      clipID(c) >= 0 else { continue }
+                if !includeArchived && c["archived"] as? Bool == true { archived.insert(bytes); continue }
+                let cwd = c["cwd"] as? String ?? ""
+                let canonical = usedPaths[cwd] ?? paths[cwd] ?? realPath(cwd)
+                row = ClipRow(c, canonicalCWD: canonical, now: time)
+            }
+            if row.archived {
+                archived.insert(bytes)
+                if !includeArchived { continue }
+            }
+            usedPaths[row.cwd ?? ""] = row.canonicalCWD
+            if !row.expired { expiry = min(expiry, row.expiration) }
+            live[bytes] = row
+            ordered.append(row)
         }
+        archivedLines = archived
+        paths = usedPaths
+        cache = live
+        stamp = now
+        nextExpiry = expiry
+        includedArchived = includeArchived
+        allRows = ordered
+        rows = ordered.filter { !$0.archived }
         return true
     }
 
-    /// Loads all clips (including archived) on demand when the user toggles archived search.
     func loadAllRows() -> [ClipRow] {
-        do {
-            return try loadLines().compactMap { line in
-                guard let c = line.clip, clipID(c) >= 0 else { return nil }
-                return ClipRow(c)
-            }
-        } catch {
-            reportStoreError(error)
-            return rows
-        }
+        refresh(includeArchived: true)
+        return allRows
     }
 }
 
@@ -1010,7 +978,10 @@ func setClipStatus(id: Int, state: String) {
     }
 }
 
-struct ClipRow: Identifiable {
+final class ClipRow: Identifiable {
+    let canonicalCWD: String
+    let expiration: Double
+    let expired: Bool
     let id: Int
     let cmd: String
     let displayCmd: String
@@ -1041,10 +1012,12 @@ struct ClipRow: Identifiable {
     }
     var toastNote: String { [context, note].filter { !$0.isEmpty }.joined(separator: "\n") }
 
-    init(_ c: Clip) {
+    init(_ c: Clip, canonicalCWD: String? = nil, now: Double = Date().timeIntervalSince1970) {
+        self.canonicalCWD = canonicalCWD ?? realPath(c["cwd"] as? String ?? "")
         id = clipID(c)
         let expiresAt = (c["expires_at"] as? NSNumber)?.doubleValue
-        let expired = expiresAt.map { $0 > 0 && Date().timeIntervalSince1970 >= $0 } ?? false
+        expiration = expiresAt.flatMap { $0 > 0 ? $0 : nil } ?? .infinity
+        expired = now >= expiration
         cmd = expired ? "[redacted]" : ((c["cmd"] as? String) ?? "")
         displayCmd = displayCommand(cmd)
         lineCount = cmd.isEmpty ? 0 : cmd.components(separatedBy: "\n").count
@@ -1115,12 +1088,11 @@ struct GroupKey: Hashable {
 /// Precomputes the earliest unfinished step per (project, group, normalized cwd) in O(N).
 final class GroupIndex {
     private var earliest: [GroupKey: ClipRow] = [:]
-    private var canon: [String: String] = [:]
 
     init(_ rows: [ClipRow]) {
         for row in rows {
             guard let group = row.group, row.status != "succeeded" else { continue }
-            let key = GroupKey(project: row.project, group: group, cwd: normalized(row.cwd))
+            let key = GroupKey(project: row.project, group: group, cwd: row.canonicalCWD)
             if let existing = earliest[key] {
                 if row.id < existing.id { earliest[key] = row }
             } else {
@@ -1129,24 +1101,16 @@ final class GroupIndex {
         }
     }
 
-    private func normalized(_ cwd: String?) -> String {
-        guard let cwd, !cwd.isEmpty else { return "" }
-        if let hit = canon[cwd] { return hit }
-        let resolved = realPath(cwd)
-        canon[cwd] = resolved
-        return resolved
-    }
-
     func blocker(for row: ClipRow) -> ClipRow? {
         guard let group = row.group else { return nil }
-        let key = GroupKey(project: row.project, group: group, cwd: normalized(row.cwd))
+        let key = GroupKey(project: row.project, group: group, cwd: row.canonicalCWD)
         guard let first = earliest[key], first.id < row.id else { return nil }
         return first
     }
 
     func nextStep(for row: ClipRow) -> ClipRow? {
         guard let group = row.group else { return nil }
-        let key = GroupKey(project: row.project, group: group, cwd: normalized(row.cwd))
+        let key = GroupKey(project: row.project, group: group, cwd: row.canonicalCWD)
         return earliest[key]
     }
 }
@@ -1292,8 +1256,8 @@ final class PickerModel: ObservableObject {
     func waiter(for id: Int) -> WaiterInfo? { waiters[id] }
 
     func isDifferentDirectory(_ row: ClipRow) -> Bool {
-        guard let active = activeDirectory, !active.isEmpty, let cwd = row.cwd, !cwd.isEmpty else { return false }
-        return realPath(cwd) != realPath(active)
+        guard let active = activeDirectory, !active.isEmpty, !row.canonicalCWD.isEmpty else { return false }
+        return row.canonicalCWD != active
     }
 
     func blocker(for row: ClipRow) -> ClipRow? { groups.blocker(for: row) }
@@ -1837,7 +1801,8 @@ final class ToastModel: ObservableObject {
     enum Style { case pending, copied, info }
     @Published var style = Style.info
     @Published var title = ""
-    @Published var cmd = ""
+    var cmd = ""
+    @Published var displayCmd = ""
     @Published var lineCount = 0
     @Published var note = ""
     @Published var footer = ""
@@ -1949,7 +1914,7 @@ struct ToastView: View {
                 }
             }
             if !model.cmd.isEmpty {
-                Text(displayCommand(model.cmd))
+                Text(model.displayCmd)
                     .font(.system(size: 12, design: .monospaced))
                     .lineLimit(4)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -2044,7 +2009,7 @@ final class ToastController {
     private var fade = 0.0
     private var shards: NSPanel?
 
-    func show(_ style: ToastModel.Style, title: String, cmd: String, note: String = "", footer: String = "",
+    func show(_ style: ToastModel.Style, title: String, cmd: String, displayCmd: String? = nil, note: String = "", footer: String = "",
               clipID: Int? = nil, activeID: Int? = nil, waiterLabel: String? = nil,
               riskLevel: RiskLevel = .none, riskReason: String? = nil, sensitive: Bool = false,
               differentDir: Bool = false, queueIndex: Int = 0, queueCount: Int = 0,
@@ -2056,6 +2021,7 @@ final class ToastController {
         model.style = style
         model.title = title
         model.cmd = cmd
+        model.displayCmd = displayCmd ?? displayCommand(cmd)
         model.lineCount = cmd.isEmpty ? 0 : cmd.components(separatedBy: "\n").count
         model.note = note
         model.footer = footer
@@ -2428,7 +2394,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func resolveActiveProject() {
         guard filterSetting == autoProject, let source = frontTerminalSource(), let dir = directory(from: source) else { return }
-        activeDirectory = dir
+        activeDirectory = realPath(dir)
         activeProject = projectName(forDirectory: dir)
     }
 
@@ -2436,7 +2402,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func resolveActiveProjectAsync(_ changed: @escaping () -> Void) {
         guard filterSetting == autoProject, let source = frontTerminalSource() else { return }
         DispatchQueue.global(qos: .userInteractive).async {
-            guard let dir = directory(from: source) else { return }
+            guard let raw = directory(from: source) else { return }
+            let dir = realPath(raw)
             let project = projectName(forDirectory: dir)
             DispatchQueue.main.async {
                 let dirChanged = dir != self.activeDirectory
@@ -2604,13 +2571,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         let differentDir = activeDirectory.flatMap { active in
-            row.cwd.flatMap { !$0.isEmpty && realPath($0) != realPath(active) }
+            !row.canonicalCWD.isEmpty && row.canonicalCWD != active
         } ?? false
         let waiterLabel = activeWaiters[row.id]?.label
         let footer = row.risk == .danger
             ? "Destructive command — click to review in Preview"
             : "Click to copy  ·  drag to move  ·  ⌘⇧C picker"
-        toast.show(.pending, title: "\(row.project) · #\(row.id)", cmd: row.cmd, note: row.toastNote,
+        toast.show(.pending, title: "\(row.project) · #\(row.id)", cmd: row.cmd, displayCmd: row.displayCmd, note: row.toastNote,
                    footer: footer, clipID: row.id, activeID: row.id, waiterLabel: waiterLabel,
                    riskLevel: row.risk, riskReason: row.riskReason, sensitive: row.sensitive,
                    differentDir: differentDir, queueIndex: toastIndex, queueCount: toastQueue.count) { [weak self] in
@@ -2664,7 +2631,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         picker.show(project: filter == allProjects ? nil : filter, activeDirectory: activeDirectory)
         if let source {
             DispatchQueue.global(qos: .userInteractive).async {
-                guard let dir = directory(from: source) else { return }
+                guard let raw = directory(from: source) else { return }
+                let dir = realPath(raw)
                 let project = projectName(forDirectory: dir)
                 DispatchQueue.main.async {
                     let dirChanged = dir != self.activeDirectory

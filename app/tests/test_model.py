@@ -187,6 +187,21 @@ let recovered = try loadLines().first!.clip!
 check(storeError == nil && clipStatus(recovered) == "failed",
       "Brief lock contention should recover via retry")
 
+// Unchanged rows are the same object across atomic rewrites, including legacy rows.
+let incremental = ClipStore()
+let initial = "{\"id\":41,\"cmd\":\"echo a\",\"cwd\":\"/tmp\"}\n"
+try initial.write(to: storeURL, atomically: true, encoding: .utf8)
+incremental.refresh()
+let first = incremental.rows[0]
+try (initial + "{\"id\":42,\"cmd\":\"echo b\",\"cwd\":\"/tmp\"}\n").write(to: storeURL, atomically: true, encoding: .utf8)
+incremental.refresh()
+check(incremental.rows[0] === first && incremental.rows[1].canonicalCWD == first.canonicalCWD,
+      "Unchanged legacy row or shared canonical path lost during refresh")
+try initial.replacingOccurrences(of: "echo a", with: "echo replacement").write(to: storeURL, atomically: true, encoding: .utf8)
+incremental.refresh()
+check(incremental.rows.count == 1 && incremental.rows[0].cmd == "echo replacement", "Legacy edit or removal missed")
+print("Incremental row identity, canonical cwd, replacement and removal passed")
+
 // A read failure must never become an empty store followed by a rewrite.
 try FileManager.default.removeItem(at: storeURL)
 try FileManager.default.createDirectory(at: storeURL, withIntermediateDirectories: false)
