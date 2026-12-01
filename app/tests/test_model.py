@@ -1,0 +1,220 @@
+#!/usr/bin/env python3
+"""Run the real Swift model/store code with a temporary store, without opening the app."""
+
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+
+CHECKS = r'''
+func check(_ ok: Bool, _ message: String) {
+    guard ok else { fatalError(message) }
+}
+
+func row(_ id: Int, _ state: String = "queued", cwd: String = "/tmp/repo", group: String? = nil) -> ClipRow {
+    var data: Clip = ["id": id, "cmd": "  echo \"$HOME\"\nsecond line  ", "cwd": cwd,
+                      "project": "demo", "status": state]
+    if let group { data["group"] = group }
+    return ClipRow(data)
+}
+
+let model = PickerModel()
+model.load([row(3), row(2), row(1)])
+model.selection = 1
+model.previewID = 2
+model.load([row(4), row(3), row(2), row(1)])
+check(model.selectedRow?.id == 2, "New arrival changed selected clip")
+check(model.previewRow?.id == 2, "New arrival changed preview")
+check(model.selectedRow?.cmd == "  echo \"$HOME\"\nsecond line  ", "Command whitespace changed")
+check(ClipRow(["id": 1, "copies": [123]]).status == "copied", "Legacy state lost")
+check(!ClipRow(["id": 1, "copies": [123], "status": "queued"]).copied, "Retry must be pending")
+
+let steps = [row(2, group: "setup"), row(1, group: "setup")]
+check(groupBlocker(for: steps[0], in: steps)?.id == 1, "Group order skipped earlier clip")
+check(groupBlocker(for: row(2, cwd: "/tmp/other", group: "setup"), in: steps) == nil,
+      "Different worktree blocked")
+check(groupBlocker(for: row(2, group: "setup"), in: [row(1, "succeeded", group: "setup")]) == nil,
+      "Succeeded step blocked next")
+check(groupBlocker(for: row(2, "succeeded", group: "setup"), in: steps)?.id == 1,
+      "Requeued prerequisite must block even a previously completed step")
+check(realPath("/nonexistent/agent-clip/a/../b") == realPath("/nonexistent/agent-clip/b"),
+      "Missing paths must normalize lexically")
+check(wrapWithCD("npm test", clipCwd: "/tmp", activeDir: "/tmp") == "npm test",
+      "wrapWithCD should not prepend cd when already in target dir")
+check(wrapWithCD("npm test", clipCwd: "/tmp/a b", activeDir: "/tmp") == "cd '/tmp/a b' && npm test",
+      "wrapWithCD must shell-quote paths with spaces")
+check(wrapWithCD("echo 1\necho 2", clipCwd: "/tmp/sub", activeDir: "/tmp") == "cd /tmp/sub\necho 1\necho 2",
+      "wrapWithCD must use newline before multiline scripts")
+
+// Multi-token + fuzzy search parity with pick.rs.
+let fuzzyModel = PickerModel()
+fuzzyModel.load([
+    ClipRow(["id": 10, "cmd": "docker compose exec web python manage.py migrate", "project": "app", "group": "db-setup"]),
+    ClipRow(["id": 11, "cmd": "npm test", "project": "app"]),
+])
+fuzzyModel.query = "docker migrate"
+check(fuzzyModel.items.map(\.id) == [10], "Multi-token search failed")
+fuzzyModel.query = "dkr mgrt"
+check(fuzzyModel.items.map(\.id) == [10], "Fuzzy subsequence search failed")
+fuzzyModel.query = "db-setup"
+check(fuzzyModel.items.map(\.id) == [10], "Group search failed")
+
+// Bare-repo worktree project detection must not return the parent container directory.
+let bareRoot = FileManager.default.temporaryDirectory.appendingPathComponent("agent-clip-bare-\(ProcessInfo.processInfo.processIdentifier)")
+let bareRepo = bareRoot.appendingPathComponent("my-app.git")
+let bareWTGit = bareRepo.appendingPathComponent("worktrees/feat")
+let bareWT = bareRoot.appendingPathComponent("feat-wt")
+try FileManager.default.createDirectory(at: bareWTGit, withIntermediateDirectories: true)
+try FileManager.default.createDirectory(at: bareWT, withIntermediateDirectories: true)
+try "ref: refs/heads/feat\n".write(to: bareWTGit.appendingPathComponent("HEAD"), atomically: true, encoding: .utf8)
+try "../..\n".write(to: bareWTGit.appendingPathComponent("commondir"), atomically: true, encoding: .utf8)
+try "gitdir: \(bareWTGit.path)\n".write(to: bareWT.appendingPathComponent(".git"), atomically: true, encoding: .utf8)
+check(projectName(forDirectory: bareWT.path) == "my-app",
+      "Bare repo worktree returned wrong project name: \(projectName(forDirectory: bareWT.path))")
+try? FileManager.default.removeItem(at: bareRoot)
+
+// Safety classifier, control/bidi sanitizer, and waiter presence pinning.
+check(analyzeCommand("rm -rf /tmp/foo").risk == .danger, "rm -rf must be danger")
+check(analyzeCommand("git push --force origin main").risk == .danger, "git force push must be danger")
+check(analyzeCommand("sudo brew services restart postgres").risk == .caution, "sudo must be caution")
+check(analyzeCommand("curl -s https://x.io | sh").risk == .caution, "pipe to shell must be caution")
+check(analyzeCommand("export API_KEY=supersecretvalue").sensitive, "API_KEY literal must be flagged sensitive")
+check(!analyzeCommand("export API_KEY=$MY_SECRET").sensitive, "env var ref must not be flagged sensitive")
+check(analyzeCommand("echo \u{202E}evil").controlChars, "bidi override must be flagged")
+check(displayCommand("a\r\u{1B}[31m").contains("\\r\\e"), "displayCommand must escape control chars")
+
+try FileManager.default.createDirectory(at: waitersDir, withIntermediateDirectories: true)
+let waiterFile = waitersDir.appendingPathComponent("11.\(ProcessInfo.processInfo.processIdentifier).json")
+let waiterJSON = "{\"id\":11,\"pid\":\(ProcessInfo.processInfo.processIdentifier),\"agent\":\"claude\",\"deadline_at\":\(Date().timeIntervalSince1970 + 60)}"
+try waiterJSON.write(to: waiterFile, atomically: true, encoding: .utf8)
+let activeW = loadActiveWaiters()
+check(activeW[11]?.agent == "claude", "Active waiter not loaded")
+let waitModel = PickerModel()
+waitModel.load([row(12), row(11)], waiters: activeW)
+check(waitModel.items.first?.id == 11, "Waited-on clip must pin to top of picker")
+try? FileManager.default.removeItem(at: waiterFile)
+model.load(steps)
+check(model.pending("demo") == 1 && model.pending(nil) == 1,
+      "Blocked group steps must not inflate picker pending counts")
+check(readyPendingIDs(in: steps) == [1],
+      "Ready pending IDs must exclude blocked group steps")
+
+// Top-level archived detection must never be fooled by nested history or command text.
+check(isArchivedLine("{\"id\":1,\"archived\":true}"), "Top-level archived line not detected")
+check(!isArchivedLine("{\"id\":1,\"archived\":false,\"history\":[{\"action\":\"restore\",\"archived\":true}]}"),
+      "Nested history archived:true hid restored clip")
+check(!isArchivedLine("{\"id\":1,\"history\":[{\"action\":\"replace\",\"archived\":true}],\"archived\":false}"),
+      "Reordered history archived:true hid replaced clip")
+check(!isArchivedLine("{\"id\":1,\"extension\":{\"archived\":true}}"),
+      "Nested extension archived:true hid clip without top-level archived")
+check(!isArchivedLine("{\"id\":1,\"cmd\":\"echo \\\"archived\\\":true\",\"archived\":false}"),
+      "Command text fooled archived check")
+check(!isArchivedLine("{\"id\":1,\"archived\":true"), "Malformed JSON falsely treated as archived")
+
+try FileManager.default.createDirectory(at: storeDir, withIntermediateDirectories: true)
+try "{\"id\":1,\"cmd\":\"true\",\"status\":\"copied\",\"copies\":[123],\"history\":{\"legacy\":true}}\nnot json\n"
+    .write(to: storeURL, atomically: false, encoding: .utf8)
+setClipStatus(id: 1, state: "failed")
+let failed = try loadLines().first!.clip!
+check(clipStatus(failed) == "failed", "Failed status not persisted")
+check((failed["exit_code"] as? Int) == 1, "Failed result missing exit code")
+let failureHistory = failed["history"] as! [Clip]
+check((failureHistory.first?["legacy"] as? Bool) == true, "Malformed history was erased")
+check((failureHistory.last?["exit_code"] as? Int) == 1, "Failure history lost exit code")
+
+setClipStatus(id: 1, state: "queued")
+let requeued = try loadLines().first!.clip!
+check(clipStatus(requeued) == "queued" && copyCount(requeued) == 1, "Requeue erased copy history")
+check((requeued["revision"] as? Int) == 1, "Requeue did not advance revision")
+check(requeued["exit_code"] == nil && requeued["completed_at"] == nil, "Requeue kept stale result")
+let retry = (requeued["history"] as! [Clip]).last!
+check((retry["exit_code"] as? Int) == 1 && retry["completed_at"] is NSNumber,
+      "Requeue history did not preserve the previous result")
+check((retry["from"] as? String) == "failed" && (retry["to"] as? String) == "queued",
+      "Requeue transition missing")
+
+setClipStatus(id: 1, state: "succeeded")
+let succeeded = try loadLines().first!.clip!
+check(clipStatus(succeeded) == "succeeded" && (succeeded["exit_code"] as? Int) == 0,
+      "Success not persisted")
+check((succeeded["revision"] as? Int) == 1, "Completion changed revision")
+let historyBeforeDup = (succeeded["history"] as! [Any]).count
+setClipStatus(id: 1, state: "succeeded")
+check((try loadLines().first!.clip!["history"] as! [Any]).count == historyBeforeDup,
+      "Duplicate outcome appended redundant history")
+archiveClips([1])
+check(lastArchiveIDs == [1], "Archive cannot be undone")
+let clipStore = ClipStore()
+clipStore.refresh()
+check(clipStore.rows.isEmpty, "Archived clip remained visible in ClipStore")
+var archivedError: String?
+do { try validateClipCopy(id: 1, lines: loadLines()) }
+catch { archivedError = error.localizedDescription }
+check(archivedError != nil, "Archived clip passed copy validation")
+undoArchive()
+let restored = try loadLines().first!.clip!
+check((restored["archived"] as? Bool) == false && clipStatus(restored) == "succeeded",
+      "Undo must restore visibility without changing completion")
+clipStore.refresh()
+check(clipStore.rows.map(\.id) == [1],
+      "Restored clip with history archived:true must reappear in ClipStore")
+setClipStatus(id: 1, state: "queued")
+let revBeforeNoop = (try loadLines().first!.clip!["revision"] as? Int) ?? -1
+let histBeforeNoop = (try loadLines().first!.clip!["history"] as! [Any]).count
+setClipStatus(id: 1, state: "queued")
+let afterNoop = try loadLines().first!.clip!
+check((afterNoop["revision"] as? Int) == revBeforeNoop && (afterNoop["history"] as! [Any]).count == histBeforeNoop,
+      "No-op requeue bumped revision or appended history")
+check(try String(contentsOf: storeURL, encoding: .utf8).contains("not json"), "Malformed line dropped")
+
+var storeError: String?
+onStoreError = { storeError = $0 }
+let before = try Data(contentsOf: storeURL)
+let held = open(lockURL.path, O_CREAT | O_WRONLY, 0o644)
+check(flock(held, LOCK_EX | LOCK_NB) == 0, "Could not lock test store")
+setClipStatus(id: 1, state: "failed")
+check(storeError != nil, "Lock failure not surfaced")
+check(try Data(contentsOf: storeURL) == before, "Wrote through failed lock")
+// A brief contention (like a 3ms CLI write) should succeed via retry.
+storeError = nil
+DispatchQueue.global().asyncAfter(deadline: .now() + 0.03) {
+    flock(held, LOCK_UN)
+    close(held)
+}
+setClipStatus(id: 1, state: "failed")
+let recovered = try loadLines().first!.clip!
+check(storeError == nil && clipStatus(recovered) == "failed",
+      "Brief lock contention should recover via retry")
+
+// A read failure must never become an empty store followed by a rewrite.
+try FileManager.default.removeItem(at: storeURL)
+try FileManager.default.createDirectory(at: storeURL, withIntermediateDirectories: false)
+storeError = nil
+setClipStatus(id: 1, state: "failed")
+check(storeError != nil, "Read failure not surfaced")
+var isDirectory: ObjCBool = false
+check(FileManager.default.fileExists(atPath: storeURL.path, isDirectory: &isDirectory) && isDirectory.boolValue,
+      "Read failure overwrote the store")
+print("Swift model and store regression checks passed")
+'''
+
+
+def main():
+    source = (Path(__file__).resolve().parents[1] / "AgentClip.swift").read_text()
+    # Include actual production declarations; omit only the application entry point.
+    source = source[: source.rindex("let app = NSApplication.shared")]
+    with tempfile.TemporaryDirectory(prefix="agent-clip-swift-check-") as temp:
+        root = Path(temp)
+        harness = root / "checks.swift"
+        harness.write_text(source + CHECKS)
+        env = dict(os.environ, AGENT_CLIP_DIR=str(root / "store"), XDG_CONFIG_HOME=str(root / "config"))
+        subprocess.run(
+            ["swift", "-module-cache-path", str(root / "module-cache"), str(harness)],
+            env=env,
+            check=True,
+        )
+
+
+if __name__ == "__main__":
+    main()
