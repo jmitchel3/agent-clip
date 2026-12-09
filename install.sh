@@ -23,6 +23,8 @@ cargo build --release --quiet --manifest-path "$ROOT/cli/Cargo.toml"
 
 swiftc -O -o "$APP/Contents/MacOS/AgentClip" "$ROOT/app/AgentClip.swift"
 strip -x "$APP/Contents/MacOS/AgentClip"
+mkdir -p "$APP/Contents/Resources"
+cp "$ROOT/app/icon/AppIcon.icns" "$APP/Contents/Resources/AppIcon.icns"
 
 cat > "$APP/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
@@ -34,6 +36,7 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>CFBundleExecutable</key><string>AgentClip</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>0.1</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>LSUIElement</key><true/>
   <key>NSAppleEventsUsageDescription</key>
   <string>Reads the front Terminal tab's directory to filter commands by project, and brings the agent's terminal tab forward when you click a toast.</string>
