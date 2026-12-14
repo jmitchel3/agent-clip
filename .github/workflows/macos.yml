@@ -29,7 +29,6 @@ jobs:
     runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 30
     env:
-      HOMEBREW_NO_AUTO_UPDATE: '1'
       PYTHONDONTWRITEBYTECODE: '1'
       RUSTUP_TOOLCHAIN: 1.92.0
       MACOSX_DEPLOYMENT_TARGET: '14.0'
@@ -44,9 +43,30 @@ jobs:
         run: |
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy \
             --target aarch64-apple-darwin,x86_64-apple-darwin
-          brew install fish shellcheck
           swiftc --version
           rustc --version
+      - name: Fetch verified shell tools
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          # The upstream fish app includes a universal CLI. Extract it without
+          # installing the app or building either tool from source on Intel.
+          curl -fsSL --retry 3 -o fish.zip \
+            https://github.com/fish-shell/fish-shell/releases/download/4.9.3/fish-4.9.3.app.zip
+          echo '3619fa92d540ed0dff4816594429290550d21b92226e0523457e5f0242c5e9a8  fish.zip' | shasum -a 256 -c -
+          ditto -x -k fish.zip .
+          echo "$PWD/fish-4.9.3.app/Contents/Resources/base/usr/local/bin" >> "$GITHUB_PATH"
+
+          case "$(uname -m)" in
+            arm64)  arch=aarch64; sha=4ea9ce683eb2a3350fb87940161b0c2c15e5d98dff3f410860401c9c9664c11a ;;
+            x86_64) arch=x86_64; sha=31b90f7479ff233e612e5a30b8120bd16194bc7453e9dfdbec40328ad791850a ;;
+            *) exit 1 ;;
+          esac
+          curl -fsSL --retry 3 -o shellcheck.tar.xz \
+            "https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.darwin.$arch.tar.xz"
+          echo "$sha  shellcheck.tar.xz" | shasum -a 256 -c -
+          tar -xJf shellcheck.tar.xz
+          echo "$PWD/shellcheck-v0.12.0" >> "$GITHUB_PATH"
       - name: Rust and workflow contracts
         working-directory: cli
         run: |
@@ -55,6 +75,8 @@ jobs:
           cargo test --locked
       - name: Shell integrations
         run: |
+          shellcheck --version
+          fish --version
           shellcheck -x -P shell install.sh scripts/*.sh shell/*.bash herdr/*.sh
           zsh -f shell/tests.zsh
           /bin/bash --noprofile --norc shell/tests.bash
