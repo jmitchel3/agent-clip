@@ -11,6 +11,7 @@ import tempfile
 
 
 CHECKS = r'''
+setbuf(stdout, nil)
 func check(_ ok: Bool, _ message: String) {
     guard ok else { fatalError(message) }
 }
@@ -321,20 +322,20 @@ checked.wait()
 // Exercise the same asynchronous store used by the menu, picker and toast.
 try FileManager.default.removeItem(at: storeURL)
 try "{\"id\":1,\"cmd\":\"echo snapshot\"}\n".write(to: storeURL, atomically: true, encoding: .utf8)
-func pump(until ready: () -> Bool) {
+func pump(_ condition: String, until ready: () -> Bool) {
     let deadline = Date().addingTimeInterval(4)
     while !ready() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.002)) }
-    check(ready(), "Timed out waiting for store publication")
+    check(ready(), "Timed out waiting for \(condition)")
 }
-let uiStore = AppStore()
+let uiStore = AppStore { _ in fatalError("Unexpected copy") }
 uiStore.refresh()
-pump { uiStore.rows.first?.id == 1 }
+pump("initial store snapshot") { uiStore.rows.first?.id == 1 }
 let busy = open(lockURL.path, O_WRONLY)
 check(flock(busy, LOCK_EX | LOCK_NB) == 0, "Lock test setup")
 onStoreError = { _ in }
 uiStore.perform(.status("failed"), ids: [1])
 check(uiStore.rows.first?.status == "failed", "Optimistic failure missing")
-pump { uiStore.rows.first?.status == "queued" }
+pump("rollback after lock contention") { uiStore.rows.first?.status == "queued" }
 flock(busy, LOCK_UN)
 close(busy)
 uiStore.perform(.archive, ids: [1])
@@ -351,17 +352,17 @@ check((finalRecord["history"] as? [Clip])?.compactMap { $0["action"] as? String 
 print("Optimistic status and archive, rollback under lock, undo and ordered durable writes passed")
 var notifications = 0
 let watcher = StoreWatcher { notifications += 1 }
-pump { notifications > 0 }
+pump("watcher registration") { notifications > 0 }
 let initialNotifications = notifications
 let eventStart = DispatchTime.now().uptimeNanoseconds
 try "{\"id\":2}\n".write(to: storeURL, atomically: true, encoding: .utf8)
-pump { notifications > initialNotifications }
+pump("atomic replacement notification") { notifications > initialNotifications }
 let afterRename = notifications
 let file = try FileHandle(forWritingTo: storeURL)
 try file.seekToEnd()
 try file.write(contentsOf: Data("{\"id\":3}\n".utf8))
 try file.close()
-pump { notifications > afterRename }
+pump("append notification after rename") { notifications > afterRename }
 print("Watcher delivered atomic replacement and append in \(Double(DispatchTime.now().uptimeNanoseconds - eventStart) / 1e6) ms total")
 // A copy offered before a concurrent CLI replacement must never mark that replacement copied.
 let offered = "{\"id\":8,\"cmd\":\"echo offered\",\"cwd\":\"/tmp\",\"revision\":1}\n"
@@ -369,12 +370,12 @@ try offered.write(to: storeURL, atomically: true, encoding: .utf8)
 var payload: String?
 let raceStore = AppStore { payload = $0; return true }
 raceStore.refresh()
-pump { raceStore.row(for: 8) != nil }
+pump("offered command") { raceStore.row(for: 8) != nil }
 let replacement = offered.replacingOccurrences(of: "offered", with: "replacement")
 try replacement.write(to: storeURL, atomically: true, encoding: .utf8)
 check(raceStore.copy(8, withCD: true, activeDir: "/private/tmp") == "echo offered" && payload == "echo offered",
       "Copy must use the displayed row and cached canonical directory")
-pump { raceStore.row(for: 8)?.cmd == "echo replacement" }
+pump("concurrent replacement") { raceStore.row(for: 8)?.cmd == "echo replacement" }
 check(raceStore.row(for: 8)?.copies == 0 && raceStore.row(for: 8)?.status == "queued", "Stale copy misattributed")
 print("Concurrent CLI replacement reconciled without recording a copy against the new command")
 
@@ -383,7 +384,7 @@ let displayedRow = raceStore.row(for: 8)!
 let newer = "{\"id\":8,\"cmd\":\"echo newest\",\"revision\":2}\n"
 try newer.write(to: storeURL, atomically: true, encoding: .utf8)
 raceStore.perform(.status("succeeded"), ids: [8], reviewed: displayedRow)
-pump { raceStore.row(for: 8)?.revision == 2 }
+pump("newer revision after stale status") { raceStore.row(for: 8)?.revision == 2 }
 check(raceStore.row(for: 8)?.status == "queued", "A stale Done completed a replacement")
 check(!raceStore.perform(.status("failed"), ids: [8], reviewed: displayedRow), "Stale toast outcome accepted")
 check(raceStore.copy(8, reviewed: displayedRow) == nil, "Stale menu copied a replacement")
@@ -396,8 +397,8 @@ check(try String(contentsOf: storeURL, encoding: .utf8) == newer, "Stale status 
 let expires = Date().timeIntervalSince1970 + 0.5
 try "{\"id\":9,\"cmd\":\"echo timed\",\"expires_at\":\(expires)}\n".write(to: storeURL, atomically: true, encoding: .utf8)
 raceStore.refresh()
-pump { raceStore.snapshot.ready == [9] }
-pump { raceStore.row(for: 9)?.expired == true }
+pump("initial expiring row") { raceStore.snapshot.ready == [9] }
+pump("TTL expiry without a file write") { raceStore.row(for: 9)?.expired == true }
 check(raceStore.snapshot.ready.isEmpty && raceStore.copy(9) == nil, "Expired clip remained ready without a file change")
 print("Stale menu and status actions rejected. Expiry refreshed without a file write.")
 
@@ -411,12 +412,12 @@ let sidebarRecords = """
 {"id":5,"project":"empty","cmd":"archive me"}
 """
 try sidebarRecords.write(to: storeURL, atomically: true, encoding: .utf8)
-let sidebarStore = AppStore()
+let sidebarStore = AppStore { _ in fatalError("Unexpected copy") }
 sidebarStore.refresh()
-pump { sidebarStore.rows.count == 4 }
+pump("sidebar fixture") { sidebarStore.rows.count == 4 }
 sidebarStore.perform(.archive, ids: [5])
 let ack = storeDir.deletingLastPathComponent().appendingPathComponent("sidebar-ok")
-pump { FileManager.default.fileExists(atPath: ack.path) }
+pump("two workspace reports from the fake Herdr peer") { FileManager.default.fileExists(atPath: ack.path) }
 print("Unix socket peer verified pane.list, grouped readiness, per-space project deduplication, null token and metadata sequence")
 print("Swift model and store regression checks passed")
 '''
@@ -452,10 +453,17 @@ def main():
     source = source[: source.rindex("let app = NSApplication.shared")]
     with tempfile.TemporaryDirectory(prefix="agent-clip-swift-check-") as temp:
         root = Path(temp)
-        harness = root / "checks.swift"
+        harness = root / "main.swift"
+        binary = root / "checks"
         harness.write_text(source + CHECKS)
         env = dict(os.environ, AGENT_CLIP_DIR=str(root / "store"), XDG_CONFIG_HOME=str(root / "config"))
         env["AGENT_CLIP_CASES"] = str(Path(__file__).resolve().parents[2] / "tests/lifecycle.json")
+        # Compile before starting the timed event-loop checks. The interpreter can
+        # otherwise perform lazy compilation while an expiry or watcher is live.
+        subprocess.run(
+            ["swiftc", "-module-cache-path", str(root / "module-cache"), str(harness), "-o", str(binary)],
+            env=env, check=True,
+        )
         # Darwin limits sockaddr_un paths to 103 bytes; some users have long TMPDIRs.
         with tempfile.TemporaryDirectory(dir="/tmp", prefix="ac-rpc-") as socket_dir:
             sock = str(Path(socket_dir) / "peer.sock")
@@ -466,11 +474,7 @@ def main():
                 thread = threading.Thread(target=peer.serve_forever, daemon=True)
                 thread.start()
                 try:
-                    subprocess.run(
-                        ["swift", "-module-cache-path", str(root / "module-cache"), str(harness)],
-                        env=env,
-                        check=True,
-                    )
+                    subprocess.run([binary], env=env, check=True, timeout=90)
                 finally:
                     peer.shutdown()
                     thread.join()

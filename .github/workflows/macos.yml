@@ -81,6 +81,10 @@ jobs:
           zsh -f shell/tests.zsh
           /bin/bash --noprofile --norc shell/tests.bash
           fish --no-config shell/tests.fish
+      - name: Swift models and fake Herdr peer
+        run: python3 app/tests/test_model.py
+      - name: Test AppKit actions on a private pasteboard and report latency
+        run: python3 app/tests/test_interactions.py --functional-only
       - name: Stage release and test installation in a temporary home
         run: |
           scripts/package-macos.sh "$RUNNER_TEMP/dist" --universal
@@ -89,10 +93,6 @@ jobs:
         env:
           AGENT_CLIP_BIN: ${{ github.workspace }}/cli/target/release/agent-clip
         run: python3 tests/test_terminal.py -v
-      - name: Swift models and fake Herdr peer
-        run: python3 app/tests/test_model.py
-      - name: Test AppKit actions on a private pasteboard and report latency
-        run: python3 app/tests/test_interactions.py --functional-only
       - name: Measure legacy and current stores without clipboard access
         run: |
           python3 -W error::ResourceWarning bench/test_bench.py -v
