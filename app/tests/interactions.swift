@@ -12,11 +12,12 @@ let strict = CommandLine.arguments[3] == "strict"
 let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical],
                                                       reason: "Measure event and handler latency")
 let id = 2000
-var didWrite: ((Double) -> Void)?
+var didWrite: ((Double, Double) -> Void)?
 let store = AppStore { command in
+    let writing = ProcessInfo.processInfo.systemUptime
     let ok = writeClipboardText(command, to: board)
     let written = ProcessInfo.processInfo.systemUptime
-    if ok { didWrite?(written) }
+    if ok { didWrite?(writing, written) }
     return ok
 }
 let delegate = AppDelegate(store: store)
@@ -24,6 +25,8 @@ let input = DispatchQueue(label: "test.mouse", qos: .userInteractive)
 var latencies: [Double] = []
 var deliveryDelays: [Double] = []
 var handlingTimes: [Double] = []
+var routingTimes: [Double] = []
+var pasteboardTimes: [Double] = []
 var copiesBefore = 0
 var held: Int32 = -1
 var eventStart = 0.0
@@ -70,13 +73,19 @@ func finish() {
     board.releaseGlobally()
     ProcessInfo.processInfo.endActivity(activity)
     for (label, samples) in [("mouse-up to pasteboard", latencies), ("input delivery", deliveryDelays),
-                             ("handler to pasteboard", handlingTimes)] {
+                             ("handler to pasteboard", handlingTimes), ("event routing", routingTimes),
+                             ("pasteboard write", pasteboardTimes)] {
         let values = samples.sorted()
         let median = (values[(values.count - 1) / 2] + values[values.count / 2]) / 2
         let p95 = values[Int(ceil(Double(values.count) * 0.95)) - 1]
         print(String(format: "%@ %@, n=%d, median %.3f ms, p95 %.3f ms, max %.3f ms",
                      surface, label, values.count, median, p95, values.last!))
     }
+    // Independent maxima can come from different events. Record the breakdown
+    // for the actual slowest click so we know where the outlier came from.
+    let slow = latencies.indices.max { latencies[$0] < latencies[$1] }!
+    print(String(format: "%@ slowest click %d, delivery %.3f ms, routing %.3f ms, pasteboard %.3f ms",
+                 surface, slow + 1, deliveryDelays[slow], routingTimes[slow], pasteboardTimes[slow]))
     print("Interaction checks passed")
     guard latencies.max()! < 2 else {
         print("Interaction gate exceeded 2 ms")
@@ -110,21 +119,28 @@ func sendClick() {
     }
 }
 
-didWrite = { written in
+didWrite = { writing, written in
     precondition(eventStart > 0 && delivered >= eventStart)
     timeout?.cancel()
     latencies.append((written - eventStart) * 1000)
     deliveryDelays.append((delivered - eventStart) * 1000)
     handlingTimes.append((written - delivered) * 1000)
+    routingTimes.append((writing - delivered) * 1000)
+    pasteboardTimes.append((written - writing) * 1000)
     DispatchQueue.main.async {
         precondition(board.string(forType: .string) == "echo test-2000")
         precondition(store.row(for: id)?.copies == copiesBefore + 1, "Missing optimistic copy")
         if held >= 0 { flock(held, LOCK_UN); close(held); held = -1 }
-        if latencies.count == sampleCount {
-            // Allow the last writer to release the lock before checking the other actions.
-            store.queue.async { DispatchQueue.main.async { finish() } }
-        } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { sendClick() }
+        // Each sample starts after the previous background write. The first
+        // click still runs under lock contention, and every event is timed
+        // from its source on the independent input queue.
+        let done = latencies.count == sampleCount
+        store.queue.async {
+            if done {
+                DispatchQueue.main.async { finish() }
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) { sendClick() }
+            }
         }
     }
 }

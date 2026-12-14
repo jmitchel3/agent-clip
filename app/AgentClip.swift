@@ -1450,10 +1450,17 @@ final class AppStore {
         guard !ids.isEmpty else { return false }
         // Capture the immutable rows before applying optimistic edits. An archive
         // may have disappeared from the active snapshot by the time Undo is clicked.
-        let expected = undo ? undoRows : Dictionary(allRows.lazy.filter { ids.contains($0.id) }
-            .map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let expected: [Int: ClipRow]
+        if undo {
+            expected = undoRows
+        } else if ids.count == 1, let id = ids.first, let row = snapshot.byID[id] {
+            expected = [id: row]
+        } else {
+            expected = Dictionary(allRows.lazy.filter { ids.contains($0.id) }
+                .map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        }
         guard expected.count == ids.count,
-              reviewed.map({ row in expected[row.id].map { row.matchesReview($0.record) } == true }) ?? true else {
+              reviewed.map({ row in expected[row.id].map { row === $0 || row.matchesReview($0.record) } == true }) ?? true else {
             reportStoreError(StoreError(message: "The selected command changed. Review it again."))
             return false
         }
@@ -1469,7 +1476,7 @@ final class AppStore {
         }
         var changed: [Int: ClipRow] = [:]
         let projected = allRows.map { row -> ClipRow in
-            guard let original = expected[row.id], original.matchesReview(row.record) else { return row }
+            guard let original = expected[row.id], original === row || original.matchesReview(row.record) else { return row }
             var c = row.record
             guard (try? edit.apply(to: &c)) == true else { return row }
             let next = ClipRow(c, canonicalCWD: row.canonicalCWD, previous: row)
@@ -1503,7 +1510,8 @@ final class AppStore {
 
     @discardableResult
     func copy(_ id: Int, withCD: Bool = false, activeDir: String? = nil, reviewed: ClipRow? = nil) -> String? {
-        guard let row = snapshot.byID[id], row.available, reviewed?.matchesReview(row.record) != false else {
+        guard let row = snapshot.byID[id], row.available,
+              reviewed == nil || reviewed === row || reviewed?.matchesReview(row.record) == true else {
             reportStoreError(StoreError(message: "Clip #\(id) is unavailable or expired."))
             return nil
         }
