@@ -38,7 +38,7 @@ class Distribution(unittest.TestCase):
             for ext in ("zsh", "bash", "fish"):
                 self.assertTrue((stage / f"shell/agent-clip.{ext}").is_file())
 
-            home = root / "isolated home"
+            home = root / "isolated & temporary home"
             home.mkdir()
             fake = root / "stubs"
             fake.mkdir()

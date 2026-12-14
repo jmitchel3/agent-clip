@@ -15,10 +15,10 @@ if [[ -f "$ROOT/cli/Cargo.toml" ]]; then
   SIGN_ID="${AGENT_CLIP_SIGN_IDENTITY:-}"
   if [ -z "$SIGN_ID" ]; then
     IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
-    if echo "$IDENTITIES" | grep -q '"Agent Clip Local"'; then
+    if [[ "$IDENTITIES" == *'"Agent Clip Local"'* ]]; then
       SIGN_ID="Agent Clip Local"
     else
-      SIGN_ID="$(echo "$IDENTITIES" | sed -n 's/.*"\(Apple Development: [^"]*\)".*/\1/p' | head -n 1)"
+      SIGN_ID="$(sed -n 's/.*"\(Apple Development: [^"]*\)".*/\1/p' <<< "$IDENTITIES" | sed -n '1p')"
     fi
   fi
   AGENT_CLIP_SIGN_IDENTITY="$SIGN_ID" "$ROOT/scripts/build-macos.sh" "$STAGE"
@@ -60,12 +60,14 @@ cat > "$PLIST" <<EOF
 <plist version="1.0">
 <dict>
   <key>Label</key><string>$LABEL</string>
-  <key>ProgramArguments</key><array><string>$APP/Contents/MacOS/AgentClip</string></array>
+  <key>ProgramArguments</key><array/>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
 </dict>
 </plist>
 EOF
+# Let the property-list writer escape special characters in the home directory.
+plutil -insert ProgramArguments.0 -string "$APP/Contents/MacOS/AgentClip" "$PLIST"
 
 # bootout returns before the old instance is gone; retry until bootstrap is accepted.
 for _ in 1 2 3 4 5 6 7 8 9 10; do
