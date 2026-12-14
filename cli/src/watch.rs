@@ -17,7 +17,10 @@ pub fn readable<const N: usize>(fds: [RawFd; N], timeout: Duration) -> io::Resul
     let mut nfds = 0;
     for fd in fds {
         if fd < 0 || fd as usize >= libc::FD_SETSIZE {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid terminal descriptor"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid terminal descriptor",
+            ));
         }
         unsafe { libc::FD_SET(fd, &mut set) };
         nfds = nfds.max(fd + 1);
@@ -61,7 +64,16 @@ fn open_evtonly(path: &Path) -> io::Result<RawFd> {
 }
 
 fn register(kq: RawFd, ev: &libc::kevent) -> io::Result<()> {
-    let rc = unsafe { libc::kevent(kq, ev as *const libc::kevent, 1, std::ptr::null_mut(), 0, std::ptr::null()) };
+    let rc = unsafe {
+        libc::kevent(
+            kq,
+            ev as *const libc::kevent,
+            1,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+        )
+    };
     if rc < 0 {
         Err(io::Error::last_os_error())
     } else {

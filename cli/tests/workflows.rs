@@ -504,7 +504,10 @@ fn run_captures_scrubbed_output_and_duration() {
     assert_eq!(st["user_note"], "verified");
     let tail = st["output_tail"].as_str().unwrap();
     assert!(tail.contains("hello ghp_<redacted>"), "secret was not scrubbed: {tail}");
-    assert!(!tail.contains("1234567890abcdef"), "secret leaked into output_tail: {tail}");
+    assert!(
+        !tail.contains("1234567890abcdef"),
+        "secret leaked into output_tail: {tail}"
+    );
 }
 
 #[test]
@@ -513,7 +516,10 @@ fn ephemeral_clip_redacts_on_completion_and_excludes_from_stats() {
     s.out(&["add", "-p", "demo", "--ephemeral"], "export API_KEY=supersecret123");
     s.out(&["add", "-p", "demo", "--ephemeral"], "export API_KEY=supersecret456");
     let stats = s.out(&["stats"], "");
-    assert!(!stats.contains("supersecret"), "ephemeral secret leaked into stats: {stats}");
+    assert!(
+        !stats.contains("supersecret"),
+        "ephemeral secret leaked into stats: {stats}"
+    );
     s.out(&["done", "1"], "");
     assert_eq!(s.status("1")["cmd"], "[redacted]");
     assert_eq!(s.status("1")["redacted"], true);
@@ -522,15 +528,29 @@ fn ephemeral_clip_redacts_on_completion_and_excludes_from_stats() {
 #[test]
 fn list_filters_show_meta_and_completions() {
     let s = Sandbox::new("filters");
-    s.out(&["add", "-p", "demo", "--agent", "claude", "--group", "setup", "-n", "db"], "pytest -k auth");
+    s.out(
+        &["add", "-p", "demo", "--agent", "claude", "--group", "setup", "-n", "db"],
+        "pytest -k auth",
+    );
     s.out(&["add", "-p", "demo", "--agent", "codex"], "npm test");
     s.out(&["done", "2"], "");
 
-    let only_queued = s.out(&["ls", "--status", "queued", "--agent", "claude", "--group", "setup", "-q", "auth"], "");
-    assert!(only_queued.contains("#1") && !only_queued.contains("#2"), "{only_queued}");
+    let only_queued = s.out(
+        &[
+            "ls", "--status", "queued", "--agent", "claude", "--group", "setup", "-q", "auth",
+        ],
+        "",
+    );
+    assert!(
+        only_queued.contains("#1") && !only_queued.contains("#2"),
+        "{only_queued}"
+    );
 
     let meta = s.out(&["show", "1", "--meta"], "");
-    assert!(meta.contains("Agent:    claude") && meta.contains("Group:    setup") && meta.contains("pytest -k auth"), "{meta}");
+    assert!(
+        meta.contains("Agent:    claude") && meta.contains("Group:    setup") && meta.contains("pytest -k auth"),
+        "{meta}"
+    );
 
     let zsh = s.out(&["completions", "zsh"], "");
     assert!(zsh.contains("#compdef agent-clip") && zsh.contains("mcp:"), "{zsh}");
@@ -585,8 +605,14 @@ fn monthly_display_ids_reset_while_preserving_canonical_ids_and_lookup() {
 
     // List displays clean `#1` for current period and `2601-1` for older period.
     let listed = s.out(&["ls", "-p", "demo"], "");
-    assert!(listed.contains("2601-1 "), "expected compact older ref in ls:\n{listed}");
-    assert!(listed.contains("#1   ") || listed.contains("#1    "), "expected clean #1 in ls:\n{listed}");
+    assert!(
+        listed.contains("2601-1 "),
+        "expected compact older ref in ls:\n{listed}"
+    );
+    assert!(
+        listed.contains("#1   ") || listed.contains("#1    "),
+        "expected clean #1 in ls:\n{listed}"
+    );
 
     // status (text & JSON) and show --meta surface the YYMM-N short ref alongside the bare # and canonical @id.
     let st_text = s.out(&["status", "1"], "");
@@ -612,7 +638,11 @@ fn monthly_display_ids_reset_while_preserving_canonical_ids_and_lookup() {
     thread::sleep(Duration::from_millis(80));
     s.out(&["done", "2"], "");
     let wait_out = waiter.wait_with_output().unwrap();
-    assert!(wait_out.status.success(), "{}", String::from_utf8_lossy(&wait_out.stderr));
+    assert!(
+        wait_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&wait_out.stderr)
+    );
     let waited: Value = serde_json::from_slice(&wait_out.stdout).unwrap();
     assert_eq!(waited["id"], 503);
     assert_eq!(waited["display_id"], 2);
@@ -667,14 +697,25 @@ fn cwd_filter_does_not_suppress_cd_and_failed_cd_guards_the_whole_script() {
         "false; printf ok > marker",
         "false || printf ok > marker",
         "echo first\ncat <<'END' > marker\nok\nEND",
-    ].iter().enumerate() {
+    ]
+    .iter()
+    .enumerate()
+    {
         fs::create_dir(&target).unwrap();
         s.out_at(&target, &["add"], script);
         let payload = s.out(&["pull", "--cwd", target.to_str().unwrap(), "--cd"], "");
         assert!(payload.starts_with("cd "), "{idx} {payload:?}");
         for shell in ["/bin/bash", "/bin/zsh"] {
-            if !Path::new(shell).exists() { continue; }
-            let exec = || Command::new(shell).args(["-c", &payload]).current_dir(&s.cwd).output().unwrap();
+            if !Path::new(shell).exists() {
+                continue;
+            }
+            let exec = || {
+                Command::new(shell)
+                    .args(["-c", &payload])
+                    .current_dir(&s.cwd)
+                    .output()
+                    .unwrap()
+            };
             assert!(exec().status.success(), "{shell}: {payload}");
             assert_eq!(fs::read_to_string(target.join("marker")).unwrap().trim(), "ok");
             fs::remove_file(target.join("marker")).unwrap();
@@ -685,4 +726,192 @@ fn cwd_filter_does_not_suppress_cd_and_failed_cd_guards_the_whole_script() {
         }
         fs::remove_dir(&target).unwrap();
     }
+}
+
+fn mcp_call(request_id: i64, name: &str, arguments: Value) -> Value {
+    json!({"jsonrpc": "2.0", "id": request_id, "method": "tools/call", "params": { "name": name, "arguments": arguments }})
+}
+
+fn mcp_text(reply: &Value) -> Value {
+    assert_eq!(reply["result"]["isError"], false, "{reply}");
+    serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+fn mcp_replies(s: &Sandbox, requests: &[Value]) -> Vec<Value> {
+    let input: String = requests.iter().map(|v| format!("{v}\n")).collect();
+    s.out(&["mcp"], &input)
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn shared_lifecycle_examples_match_cli_and_mcp() {
+    let s = Sandbox::new("shared-lifecycle");
+    let examples: Vec<Value> = serde_json::from_str(include_str!("../../tests/lifecycle.json")).unwrap();
+    for example in examples {
+        let name = example["name"].as_str().unwrap();
+        let records = example["records"].as_array().unwrap();
+        s.write_store(&records.iter().map(|v| format!("{v}\n")).collect::<String>());
+        let id = example["target"].as_i64().unwrap();
+        let canonical = format!("@{id}");
+        let lookup = example["lookup"].as_str().unwrap_or(&canonical);
+        let mut args = vec![example["action"].as_str().unwrap(), lookup];
+        let revision = example["expected_revision"].to_string();
+        if revision != "null" {
+            args.extend(["--revision", &revision]);
+        }
+        let result = s.run(&args, "");
+        assert_eq!(
+            result.status.success(),
+            example["denied"] != true,
+            "{name}: {:?}",
+            result.stderr
+        );
+        if example["denied"] == true {
+            assert_eq!(&s.clips(), records, "{name}");
+        }
+        let status = s.status(&canonical);
+        assert_eq!(status["status"], example["status"], "{name}");
+        assert_eq!(status["revision"], example["revision"], "{name}");
+        assert_eq!(status["archived"], example["archived"] == true, "{name}");
+        if let Some(cmd) = example["command"].as_str() {
+            assert_eq!(status["cmd"], cmd, "{name}");
+        }
+        for key in example["absent"].as_array().into_iter().flatten() {
+            assert!(status.get(key.as_str().unwrap()).is_none(), "{name} {key}");
+        }
+        if let Some(history) = example["history"].as_object() {
+            let last = status["history"].as_array().unwrap().last().unwrap();
+            for (key, expected) in history {
+                assert_eq!(last[key], *expected, "{name} {key}");
+            }
+        }
+        let replies = mcp_replies(
+            &s,
+            &[
+                mcp_call(1, "get_command_status", json!({"id":id})),
+                mcp_call(2, "list_pending", json!({})),
+            ],
+        );
+        assert_eq!(mcp_text(&replies[0]), status, "{name}");
+        let listed = mcp_text(&replies[1]);
+        let ready: Vec<_> = listed["clips"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["ready"] == true)
+            .map(|c| &c["id"])
+            .collect();
+        assert_eq!(json!(ready), example["ready"], "{name}");
+        if let Some(hidden) = example["redact"].as_str() {
+            assert!(!status.to_string().contains(hidden), "{name}");
+            assert!(!s.out(&["ls", "--json", "--all"], "").contains(hidden), "{name}");
+            assert!(!s.out(&["show", &canonical, "--meta"], "").contains(hidden), "{name}");
+            if example["action"] == "done" && example["denied"] != true {
+                assert!(!json!(s.clips()).to_string().contains(hidden), "{name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn expiry_and_ephemeral_retention_are_enforced_on_every_handoff() {
+    let s = Sandbox::new("retention");
+    s.out(&["add"], "echo original");
+    s.out(&["add", "--ttl", "1h", "--ephemeral"], "echo original");
+    let stricter = s.status("1");
+    assert_eq!(stricter["ephemeral"], true);
+    assert!(stricter["expires_at"].is_number());
+    s.out(&["add", "--ttl", "2h"], "echo original");
+    assert_eq!(s.clips().len(), 1);
+    assert_eq!(s.status("1")["expires_at"], stricter["expires_at"]);
+    s.out(&["replace", "1"], "echo secret");
+    assert!(!s.clips()[0].to_string().contains("original"));
+    s.out(&["run", "1", "--yes", "--capture", "--note", "secret annotation"], "");
+    assert!(!s.clips()[0].to_string().contains("secret"));
+    assert_eq!(s.status("1")["redacted"], true);
+    let before = s.clips();
+    for args in [vec!["pull", "1"], vec!["run", "1", "--yes"], vec!["retry", "1"]] {
+        assert!(!s.run(&args, "").status.success(), "{args:?}");
+    }
+    assert_eq!(s.clips(), before);
+
+    s.write_store("{\"id\":2,\"cmd\":\"echo hidden-expired\",\"expires_at\":1,\"group\":\"test\"}\n");
+    for args in [
+        vec!["pull", "2"],
+        vec!["run", "2", "--yes"],
+        vec!["retry", "2"],
+        vec!["run", "--group", "test", "--yes", "-p", ""],
+    ] {
+        assert!(!s.run(&args, "").status.success(), "{args:?}");
+    }
+    assert!(s.clips()[0].get("copies").is_none());
+    s.out(&["replace", "2"], "echo fresh");
+    assert!(!s.clips()[0].to_string().contains("hidden-expired"));
+    assert_eq!(s.out(&["pull", "2"], ""), "echo fresh\n");
+}
+
+#[test]
+fn waits_expire_without_store_writes_and_never_follow_replacements() {
+    let s = Sandbox::new("wait-for-expiry");
+    s.out(&["add", "--ttl", "0.3s"], "echo hidden-expired");
+    let result = s.run(&["wait", "1", "--timeout", "3", "--json"], "");
+    assert_eq!(result.status.code(), Some(1));
+    let cli: Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(cli["expired"], true);
+    assert_eq!(cli["timed_out"], false);
+    assert!(!cli.to_string().contains("hidden-expired"));
+    let replies = mcp_replies(
+        &s,
+        &[mcp_call(1, "wait_for_command", json!({"id":1, "timeout_seconds":0.5}))],
+    );
+    assert_eq!(mcp_text(&replies[0]), cli);
+
+    s.out(&["replace", "1"], "echo next");
+    let waiter = s.start_wait("1");
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    while !fs::read_dir(s.store.join("waiters"))
+        .unwrap()
+        .flatten()
+        .any(|e| e.path().extension().is_some_and(|s| s == "json"))
+    {
+        assert!(std::time::Instant::now() < deadline, "waiter failed to register");
+        thread::sleep(Duration::from_millis(10));
+    }
+    s.out(&["replace", "1"], "echo later");
+    s.out(&["done", "1"], "");
+    let result = waiter.wait_with_output().unwrap();
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("changed"));
+    assert_eq!(fs::read_dir(s.store.join("waiters")).unwrap().count(), 0);
+}
+
+#[test]
+fn mcp_filters_before_limiting_and_serves_requests_while_waiting() {
+    let s = Sandbox::new("mcp-concurrent");
+    s.out(&["add"], "echo queued");
+    s.out(&["add"], "echo complete");
+    s.out(&["done", "2"], "");
+    let replies = mcp_replies(
+        &s,
+        &[
+            mcp_call(1, "list_pending", json!({"limit":1})),
+            mcp_call(
+                2,
+                "wait_for_command",
+                json!({"id":1, "revision":0, "timeout_seconds":0.5}),
+            ),
+            json!({"jsonrpc":"2.0", "id":3, "method":"ping"}),
+            mcp_call(4, "replace_command", json!({"id":1,"revision":0,"cmd":"echo new"})),
+            mcp_call(5, "replace_command", json!({"id":1,"revision":0,"cmd":"echo stale"})),
+        ],
+    );
+    assert_eq!(mcp_text(&replies[0])["clips"][0]["id"], 1);
+    assert_eq!(replies[1]["id"], 3);
+    let reply = |id| replies.iter().find(|v| v["id"] == id).unwrap();
+    assert_eq!(reply(2)["result"]["isError"], true);
+    assert_eq!(mcp_text(reply(4))["revision"], 1);
+    assert_eq!(reply(5)["result"]["isError"], true);
+    assert_eq!(s.status("1")["cmd"], "echo new");
 }

@@ -198,6 +198,57 @@ let recovered = try loadLines().first!.clip!
 check(storeError == nil && clipStatus(recovered) == "failed",
       "Brief lock contention should recover via retry")
 
+// Rust runs these same actions through the CLI and checks MCP responses.
+let casesURL = URL(fileURLWithPath: ProcessInfo.processInfo.environment["AGENT_CLIP_CASES"]!)
+let examples = try JSONSerialization.jsonObject(with: Data(contentsOf: casesURL)) as! [Clip]
+for example in examples {
+    let name = example["name"] as! String
+    let records = example["records"] as! [Clip]
+    let target = example["target"] as! Int
+    let raw = try records.map { String(decoding: try JSONSerialization.data(withJSONObject: $0), as: UTF8.self) }
+        .joined(separator: "\n") + "\n"
+    try raw.write(to: storeURL, atomically: true, encoding: .utf8)
+    let picker = PickerModel()
+    picker.load(records.reversed().map { ClipRow($0) })
+    picker.query = example["lookup"] as? String ?? "@\(target)"
+    check(picker.selectedRow?.id == target, name + " lookup")
+    var displayed = picker.selectedRow!.record
+    if let rev = example["expected_revision"] { displayed["revision"] = rev }
+    let edit: ClipEdit
+    switch example["action"] as! String {
+    case "retry": edit = .status("queued")
+    case "archive": edit = .archive
+    case "done": edit = .status("succeeded")
+    default: fatalError("Unknown action")
+    }
+    storeError = nil
+    let written = edit.persist([target], expected: [target: ClipRow(displayed)])
+    let denied = example["denied"] as? Bool == true
+    check(written.isEmpty == denied && (storeError != nil) == denied, name + " write")
+    if denied { check(try String(contentsOf: storeURL, encoding: .utf8) == raw, name + " changed the file") }
+    let all = try loadLines().compactMap(\.clip).map { ClipRow($0) }
+    let current = all.first { $0.id == target }!
+    check(current.status == example["status"] as? String && current.revision == example["revision"] as? Int, name + " outcome")
+    check(current.archived == (example["archived"] as? Bool == true), name + " archived")
+    let ready = Set(example["ready"] as! [Int])
+    check(ClipSnapshot(all).ready == ready && readyPendingIDs(in: all) == ready, name + " ready")
+    picker.load(all.reversed())
+    check(picker.pending(nil) == ready.count, name + " pending count")
+    if let cmd = example["command"] as? String { check(current.cmd == cmd, name + " command") }
+    for key in example["absent"] as? [String] ?? [] { check(current.record[key] == nil, name + " stale " + key) }
+    if let previous = example["history"] as? Clip {
+        let last = (current.record["history"] as! [Clip]).last!
+        for (key, value) in previous {
+            check((last[key] as? NSObject)?.isEqual(value) == true, name + " history " + key)
+        }
+    }
+    if let hidden = example["redact"] as? String {
+        check(!current.searchText.contains(hidden) && !current.displayCmd.contains(hidden), name + " still visible")
+        if !denied { check(try !String(contentsOf: storeURL, encoding: .utf8).contains(hidden), name + " persisted") }
+    }
+}
+print("Shared lifecycle cases passed (\(examples.count))")
+
 // Unchanged rows are the same object across atomic rewrites, including legacy rows.
 var resolutions = 0
 let incremental = ClipStore { path in resolutions += 1; return realPath(path) }
@@ -320,6 +371,26 @@ pump { raceStore.row(for: 8)?.cmd == "echo replacement" }
 check(raceStore.row(for: 8)?.copies == 0 && raceStore.row(for: 8)?.status == "queued", "Stale copy misattributed")
 print("Concurrent CLI replacement reconciled without recording a copy against the new command")
 
+// A displayed revision can be superseded on disk or in the app snapshot.
+let displayedRow = raceStore.row(for: 8)!
+let newer = "{\"id\":8,\"cmd\":\"echo newest\",\"revision\":2}\n"
+try newer.write(to: storeURL, atomically: true, encoding: .utf8)
+raceStore.perform(.status("succeeded"), ids: [8], reviewed: displayedRow)
+pump { raceStore.row(for: 8)?.revision == 2 }
+check(raceStore.row(for: 8)?.status == "queued", "A stale Done completed a replacement")
+check(!raceStore.perform(.status("failed"), ids: [8], reviewed: displayedRow), "Stale toast outcome accepted")
+check(raceStore.copy(8, reviewed: displayedRow) == nil, "Stale menu copied a replacement")
+raceStore.queue.sync {}
+check(try String(contentsOf: storeURL, encoding: .utf8) == newer, "Stale status changed replacement on disk")
+
+let expires = Date().timeIntervalSince1970 + 0.5
+try "{\"id\":9,\"cmd\":\"echo timed\",\"expires_at\":\(expires)}\n".write(to: storeURL, atomically: true, encoding: .utf8)
+raceStore.refresh()
+pump { raceStore.snapshot.ready == [9] }
+pump { raceStore.row(for: 9)?.expired == true }
+check(raceStore.snapshot.ready.isEmpty && raceStore.copy(9) == nil, "Expired clip remained ready without a file change")
+print("Stale menu and status actions rejected. Expiry refreshed without a file write.")
+
 // Exercise the production write -> snapshot -> Unix socket path. The fake peer
 // acknowledges a unique final token only when both workspaces were reported.
 let sidebarRecords = """
@@ -374,6 +445,7 @@ def main():
         harness = root / "checks.swift"
         harness.write_text(source + CHECKS)
         env = dict(os.environ, AGENT_CLIP_DIR=str(root / "store"), XDG_CONFIG_HOME=str(root / "config"))
+        env["AGENT_CLIP_CASES"] = str(Path(__file__).resolve().parents[2] / "tests/lifecycle.json")
         # Darwin limits sockaddr_un paths to 103 bytes; some users have long TMPDIRs.
         with tempfile.TemporaryDirectory(dir="/tmp", prefix="ac-rpc-") as socket_dir:
             sock = str(Path(socket_dir) / "peer.sock")

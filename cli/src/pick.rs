@@ -6,7 +6,8 @@
 
 use super::{
     current_period, detect_project, die, file_stamp, format_clip_label, format_label_with_short, format_short_id,
-    herdr, parse, paths, period_yymm, py_strip, safety, try_lock, visible, waiters, watch, ClipRef, ReviewKey, Store, PROJECT,
+    herdr, parse, paths, period_yymm, py_strip, safety, try_lock, visible, waiters, watch, ClipRef, ReviewKey, Store,
+    PROJECT,
 };
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -278,7 +279,9 @@ impl Picker {
         self.current_period = current_period();
         self.preview_cache = None;
         let now = super::now();
-        self.next_deadline = s.clips().filter_map(|(_, c)| c.expires_at)
+        self.next_deadline = s
+            .clips()
+            .filter_map(|(_, c)| c.expires_at)
             .chain(active_waiters.values().map(|w| w.deadline_at))
             .filter(|t| *t > now)
             .min_by(f64::total_cmp);
@@ -385,7 +388,7 @@ impl Picker {
                     .map(|(i, _)| i)
                     .collect(),
                 ClipRef::DisplayOrCanonical(num) => {
-                    let by_display: Vec<usize> = self
+                    let mut by_display: Vec<usize> = self
                         .rows
                         .iter()
                         .enumerate()
@@ -393,6 +396,7 @@ impl Picker {
                         .map(|(i, _)| i)
                         .collect();
                     if !by_display.is_empty() {
+                        by_display.sort_by_key(|&i| (self.rows[i].archived, std::cmp::Reverse(self.rows[i].id)));
                         by_display
                     } else {
                         self.rows
@@ -627,9 +631,7 @@ fn preview_lines(r: &Row, width: usize) -> Vec<String> {
 fn draw_preview(t: &mut Term, p: &mut Picker, status: Option<&str>) {
     let (w, h) = t.size();
     let body = h.saturating_sub(2);
-    let Some((row_id, row_label, width)) = p
-        .selected()
-        .map(|r| (r.id, r.label_with_short(), w.saturating_sub(2)))
+    let Some((row_id, row_label, width)) = p.selected().map(|r| (r.id, r.label_with_short(), w.saturating_sub(2)))
     else {
         p.preview = false;
         return;
@@ -685,7 +687,10 @@ fn draw(t: &mut Term, p: &mut Picker, hints: &str, status: Option<&str>) {
     } else {
         fit(&p.query, w.saturating_sub(if p.show_archived { 16 } else { 4 }))
     };
-    line(&format!(" {ACCENT}❯{RESET} {search}\x1b[7m \x1b[27m{archived_tag}"), &mut out);
+    line(
+        &format!(" {ACCENT}❯{RESET} {search}\x1b[7m \x1b[27m{archived_tag}"),
+        &mut out,
+    );
 
     // Tab strip; if it overflows, drop tabs from the left until the current one fits.
     let tabs: Vec<(String, bool)> = p
@@ -813,7 +818,11 @@ fn draw(t: &mut Term, p: &mut Picker, hints: &str, status: Option<&str>) {
         };
         let meta = fit(&meta.join(" · "), w.saturating_sub(10));
         let b_used = 1 + 6 + 2 + display_width(&meta);
-        let dot_color = if !r.archived && r.state == "queued" { ACCENT } else { DIM };
+        let dot_color = if !r.archived && r.state == "queued" {
+            ACCENT
+        } else {
+            DIM
+        };
         line(
             &format!("{bar}      {dot_color}{dot}{RESET}{bg} {DIM}{}", pad(&meta, b_used)),
             &mut out,
@@ -882,8 +891,12 @@ fn update_clip(key: ReviewKey, action: &str) -> Result<(), String> {
         let mut s = Store::try_load_active_and_canonical_id(&p, key.id)?;
         let i = s.reviewed_index(key)?;
         match action {
-            "done" | "failed" => { super::ready_command(&s, i)?; }
-            "requeue" => { s.clip(i).available_command()?; }
+            "done" | "failed" => {
+                super::ready_command(&s, i)?;
+            }
+            "requeue" => {
+                s.clip(i).available_command()?;
+            }
             _ => {}
         }
         let changed = match action {
@@ -979,12 +992,14 @@ pub fn cmd_pick(args: &[String]) {
     let mut term = Term::open();
     // Some macOS PTYs reject EVFILT_READ on /dev/tty. If either registration
     // fails, poll the terminal and both stamps instead of waiting on a partial set.
-    let mut watcher = watch::StoreWatch::new(&p.dir, &p.store).and_then(|mut w| {
-        w.add_read_fd(term.tty.as_raw_fd())?;
-        w.watch_waiters(&waiters_dir)?;
-        let _ = w.add_sigwinch();
-        Ok(w)
-    }).ok();
+    let mut watcher = watch::StoreWatch::new(&p.dir, &p.store)
+        .and_then(|mut w| {
+            w.add_read_fd(term.tty.as_raw_fd())?;
+            w.watch_waiters(&waiters_dir)?;
+            let _ = w.add_sigwinch();
+            Ok(w)
+        })
+        .ok();
     let mut size = term.size();
     let mut status: Option<(String, Instant)> = None;
     let mut chosen: Option<ReviewKey> = None;
@@ -1015,8 +1030,12 @@ pub fn cmd_pick(args: &[String]) {
         let status_wait = status
             .as_ref()
             .map(|(_, at)| Duration::from_secs(3).saturating_sub(at.elapsed()));
-        let wait = status_wait.into_iter()
-            .chain(pk.next_deadline.and_then(|t| Duration::try_from_secs_f64((t - super::now()).max(0.0)).ok()))
+        let wait = status_wait
+            .into_iter()
+            .chain(
+                pk.next_deadline
+                    .and_then(|t| Duration::try_from_secs_f64((t - super::now()).max(0.0)).ok()),
+            )
             .min();
         let bytes = if let Some(w) = watcher.as_mut() {
             match w.wait(wait) {
@@ -1113,7 +1132,10 @@ pub fn cmd_pick(args: &[String]) {
                     if let Some((review, is_archived, label)) = sel {
                         if is_archived {
                             let result = update_clip(review, "restore");
-                            status = Some((result.map_or_else(|e| e, |_| format!("restored {label}")), Instant::now()));
+                            status = Some((
+                                result.map_or_else(|e| e, |_| format!("restored {label}")),
+                                Instant::now(),
+                            ));
                         } else {
                             let result = update_clip(review, "archive");
                             if result.is_ok() {
@@ -1136,7 +1158,10 @@ pub fn cmd_pick(args: &[String]) {
                         if result.is_ok() && last_archived.as_ref().is_some_and(|(lid, _)| *lid == review) {
                             last_archived = None;
                         }
-                        status = Some((result.map_or_else(|e| e, |_| format!("restored {label}")), Instant::now()));
+                        status = Some((
+                            result.map_or_else(|e| e, |_| format!("restored {label}")),
+                            Instant::now(),
+                        ));
                     }
                 }
                 Key::Ctrl(key @ (b'd' | b'f' | b'r')) => {
@@ -1340,7 +1365,9 @@ mod tests {
     fn failed_delivery_keeps_pending_state_and_history() {
         let mut s = store(&[json!({"id": 1, "cmd": "echo ready", "copies": [], "status": "queued"})]);
         let before = s.value(0);
-        let result = deliver_in_store(&mut s, ReviewKey { id: 1, revision: 0 }, "inserted", |_| Err("pane closed".into()));
+        let result = deliver_in_store(&mut s, ReviewKey { id: 1, revision: 0 }, "inserted", |_| {
+            Err("pane closed".into())
+        });
         assert_eq!(result, Err("pane closed".into()));
         assert_eq!(s.value(0), before);
         deliver_in_store(&mut s, ReviewKey { id: 1, revision: 0 }, "inserted", |cmd| {
@@ -1371,7 +1398,12 @@ mod tests {
             json!({"id": 1, "cmd": "first", "project": "demo", "cwd": "/tmp", "group": "setup"}),
             json!({"id": 2, "cmd": "second", "project": "demo", "cwd": "/tmp", "group": "setup"}),
         ]);
-        assert!(deliver_in_store(&mut s, ReviewKey { id: 2, revision: 0 }, "copied", |_| panic!("must not deliver blocked step")).is_err());
+        assert!(
+            deliver_in_store(&mut s, ReviewKey { id: 2, revision: 0 }, "copied", |_| panic!(
+                "must not deliver blocked step"
+            ))
+            .is_err()
+        );
         s.modify(0, |o| {
             o.insert("status".into(), json!("succeeded"));
         });
@@ -1379,7 +1411,12 @@ mod tests {
         s.modify(1, |o| {
             o.insert("archived".into(), json!(true));
         });
-        assert!(deliver_in_store(&mut s, ReviewKey { id: 2, revision: 0 }, "copied", |_| panic!("must not deliver archived clip")).is_err());
+        assert!(
+            deliver_in_store(&mut s, ReviewKey { id: 2, revision: 0 }, "copied", |_| panic!(
+                "must not deliver archived clip"
+            ))
+            .is_err()
+        );
     }
 
     #[test]

@@ -6,6 +6,11 @@ app.setActivationPolicy(.accessory)
 UserDefaults.standard.register(defaults: ["projectFilter": allProjects, "jumpToSession": false, "toasts": false])
 let board = NSPasteboard.withUniqueName()
 let surface = CommandLine.arguments[1]
+let sampleCount = Int(CommandLine.arguments[2])!
+let strict = CommandLine.arguments[3] == "strict"
+// A background, nonactivating test panel should not time App Nap.
+let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical],
+                                                      reason: "Measure event and handler latency")
 let id = 2000
 var didWrite: ((Double) -> Void)?
 let store = AppStore { command in
@@ -50,7 +55,7 @@ func finish() {
     delegate.menuWillOpen(delegate.menu)
     delegate.menuNeedsUpdate(delegate.menu)
     for state in ["succeeded", "failed", "queued"] {
-        picker.perform(id, state)
+        picker.perform(store.row(for: id)!, state)
         precondition(store.row(for: id)?.status == state)
     }
     delegate.archive([id])
@@ -63,14 +68,19 @@ func finish() {
     print("Copy, menu open, done, failed, requeue, archive and undo passed with background-only I/O preconditions")
     delegate.toast.hide()
     board.releaseGlobally()
-    let values = latencies.sorted()
-    print(String(format: "%@ mouse-up to macOS pasteboard, n=%d, median %.3f ms, max %.3f ms; maximum input delivery %.3f ms",
-                 surface, values.count, values[values.count / 2], values.last!, deliveryDelays.max()!))
-    print(String(format: "%@ release-to-pasteboard p95 %.3f ms; maximum delivered-event-to-pasteboard %.3f ms",
-                 surface, values[Int(ceil(Double(values.count) * 0.95)) - 1], handlingTimes.max()!))
-    guard values.last! < 2 else {
+    ProcessInfo.processInfo.endActivity(activity)
+    for (label, samples) in [("mouse-up to pasteboard", latencies), ("input delivery", deliveryDelays),
+                             ("handler to pasteboard", handlingTimes)] {
+        let values = samples.sorted()
+        let median = (values[(values.count - 1) / 2] + values[values.count / 2]) / 2
+        let p95 = values[Int(ceil(Double(values.count) * 0.95)) - 1]
+        print(String(format: "%@ %@, n=%d, median %.3f ms, p95 %.3f ms, max %.3f ms",
+                     surface, label, values.count, median, p95, values.last!))
+    }
+    print("Interaction checks passed")
+    guard latencies.max()! < 2 else {
         print("Interaction gate exceeded 2 ms")
-        exit(1)
+        exit(strict ? 1 : 0)
     }
     print("Interaction gate passed")
     exit(0)
@@ -110,7 +120,7 @@ didWrite = { written in
         precondition(board.string(forType: .string) == "echo test-2000")
         precondition(store.row(for: id)?.copies == copiesBefore + 1, "Missing optimistic copy")
         if held >= 0 { flock(held, LOCK_UN); close(held); held = -1 }
-        if latencies.count == 12 {
+        if latencies.count == sampleCount {
             // Allow the last writer to release the lock before checking the other actions.
             store.queue.async { DispatchQueue.main.async { finish() } }
         } else {

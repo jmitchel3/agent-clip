@@ -213,9 +213,7 @@ impl Clip {
     }
     fn cli_ref(&self, cur_period: &str) -> String {
         match self.period() {
-            Some(ref p) if p != cur_period => self
-                .short_id()
-                .unwrap_or_else(|| format!("{p}#{}", self.display_id())),
+            Some(ref p) if p != cur_period => self.short_id().unwrap_or_else(|| format!("{p}#{}", self.display_id())),
             _ => self.display_id().to_string(),
         }
     }
@@ -226,19 +224,34 @@ impl Clip {
         self.project.as_deref().unwrap_or("")
     }
     fn note(&self) -> &str {
-        self.note.as_deref().unwrap_or("")
+        if self.unavailable() {
+            ""
+        } else {
+            self.note.as_deref().unwrap_or("")
+        }
     }
     fn review_key(&self) -> ReviewKey {
-        ReviewKey { id: self.id(), revision: self.revision() }
+        ReviewKey {
+            id: self.id(),
+            revision: self.revision(),
+        }
+    }
+    fn redacted(&self) -> bool {
+        self.redacted == Some(true) || (self.ephemeral() && matches!(self.state(), "succeeded" | "failed"))
+    }
+    fn unavailable(&self) -> bool {
+        self.is_expired() || self.redacted()
     }
     fn available_command(&self) -> Result<&str, &'static str> {
         if self.is_expired() {
             return Err("clip expired; replace it or archive it");
         }
-        if self.redacted == Some(true) || (self.ephemeral() && matches!(self.state(), "succeeded" | "failed")) {
+        if self.redacted() {
             return Err("clip was redacted; replace it or archive it");
         }
-        self.cmd.as_deref().filter(|cmd| !cmd.trim().is_empty() && !cmd.contains('\0'))
+        self.cmd
+            .as_deref()
+            .filter(|cmd| !cmd.trim().is_empty() && !cmd.contains('\0'))
             .ok_or("clip has no usable command")
     }
     fn cmd(&self) -> &str {
@@ -290,10 +303,7 @@ impl Clip {
 /// Converts `"2026-12"` -> `"2612"`.
 pub fn period_yymm(period: &str) -> Option<String> {
     let b = period.as_bytes();
-    if b.len() == 7
-        && b[4] == b'-'
-        && b[0..4].iter().all(u8::is_ascii_digit)
-        && b[5..7].iter().all(u8::is_ascii_digit)
+    if b.len() == 7 && b[4] == b'-' && b[0..4].iter().all(u8::is_ascii_digit) && b[5..7].iter().all(u8::is_ascii_digit)
     {
         return Some(format!("{}{}", &period[2..4], &period[5..7]));
     }
@@ -332,10 +342,7 @@ fn parse_period_prefix(s: &str) -> Option<String> {
         }
         return None;
     }
-    if b.len() == 7
-        && b[4] == b'-'
-        && b[0..4].iter().all(u8::is_ascii_digit)
-        && b[5..7].iter().all(u8::is_ascii_digit)
+    if b.len() == 7 && b[4] == b'-' && b[0..4].iter().all(u8::is_ascii_digit) && b[5..7].iter().all(u8::is_ascii_digit)
     {
         let mm: u32 = s[5..7].parse().ok()?;
         if (1..=12).contains(&mm) {
@@ -732,9 +739,14 @@ impl Store {
     }
 
     fn reviewed_index(&self, key: ReviewKey) -> Result<usize, String> {
-        let i = self.find_canonical(key.id).ok_or_else(|| format!("clip @{} no longer exists", key.id))?;
+        let i = self
+            .find_canonical(key.id)
+            .ok_or_else(|| format!("clip @{} no longer exists", key.id))?;
         if self.clip(i).review_key() != key {
-            return Err(format!("clip @{} changed since review; review the new command first", key.id));
+            return Err(format!(
+                "clip @{} changed since review; review the new command first",
+                key.id
+            ));
         }
         Ok(i)
     }
@@ -751,11 +763,7 @@ impl Store {
             ClipRef::DisplayOrCanonical(num) => {
                 // Prefer newest unarchived clip matching display_id, then newest archived
                 // clip matching display_id, then fall back to the permanent canonical ID.
-                if let Some((i, _)) = self
-                    .clips()
-                    .rev()
-                    .find(|(_, c)| c.display_id() == num && !c.archived())
-                {
+                if let Some((i, _)) = self.clips().rev().find(|(_, c)| c.display_id() == num && !c.archived()) {
                     return Some(i);
                 }
                 if let Some((i, _)) = self.clips().rev().find(|(_, c)| c.display_id() == num) {
@@ -779,6 +787,33 @@ impl Store {
         serde_json::from_str(&self.entries[i].raw).unwrap_or(Value::Null)
     }
 
+    /// All command-bearing CLI and MCP views use the same projection. Raw values
+    /// are reserved for persistence and internal integration metadata.
+    fn public_value(&self, i: usize) -> Value {
+        let c = self.clip(i);
+        let mut value = self.value(i);
+        value["display_id"] = json!(c.display_id());
+        value["revision"] = json!(c.revision());
+        value["archived"] = json!(c.archived());
+        value["status"] = json!(c.state());
+        if let Some(period) = c.period() {
+            value["period"] = json!(period);
+            if let Some(short) = format_short_id(c.display_id(), Some(&period)) {
+                value["short_id"] = json!(short);
+            }
+        }
+        let expired = c.is_expired();
+        if expired {
+            value["expired"] = json!(true);
+        }
+        if expired || c.redacted() {
+            workflow::redact(value.as_object_mut().unwrap());
+        } else if c.ephemeral() {
+            workflow::redact_history(value.as_object_mut().unwrap());
+        }
+        value
+    }
+
     /// Rewrites one entry through a full JSON round trip (key order preserved).
     fn modify(&mut self, i: usize, f: impl FnOnce(&mut Map<String, Value>)) {
         let mut v = self.value(i);
@@ -787,10 +822,7 @@ impl Store {
             let raw = serde_json::to_string(&v).unwrap();
             let clip: Option<Clip> = serde_json::from_value(v).ok();
             self.entries[i].id = clip.as_ref().and_then(|c| c.id).or(self.entries[i].id);
-            self.entries[i].display_id = clip
-                .as_ref()
-                .and_then(|c| c.display_id)
-                .or(self.entries[i].display_id);
+            self.entries[i].display_id = clip.as_ref().and_then(|c| c.display_id).or(self.entries[i].display_id);
             self.entries[i].period = clip
                 .as_ref()
                 .and_then(|c| c.period.as_deref().filter(|s| !s.is_empty()).map(String::from))
@@ -853,7 +885,7 @@ impl Store {
         res.map_err(|e| format!("cannot write store: {e}"))
     }
 
-    fn append(&self, p: &Paths, line: &str) {
+    fn append(&self, p: &Paths, line: &str) -> Result<(), String> {
         let sep = if self.ends_with_newline { "" } else { "\n" };
         let res = OpenOptions::new()
             .create(true)
@@ -861,9 +893,7 @@ impl Store {
             .mode(0o600)
             .open(&p.store)
             .and_then(|mut f| f.write_all(format!("{sep}{line}\n").as_bytes()));
-        if let Err(e) = res {
-            die(&format!("cannot write store: {e}"));
-        }
+        res.map_err(|e| format!("cannot write store: {e}"))
     }
 }
 
@@ -922,8 +952,12 @@ fn git_context(cwd: &Path) -> (String, String, String, String) {
         let (gitdir, common) = if meta.is_dir() {
             (dotgit.clone(), Some(dotgit))
         } else {
-            let Ok(text) = fs::read_to_string(&dotgit) else { continue };
-            let Some(path) = text.trim().strip_prefix("gitdir:") else { continue };
+            let Ok(text) = fs::read_to_string(&dotgit) else {
+                continue;
+            };
+            let Some(path) = text.trim().strip_prefix("gitdir:") else {
+                continue;
+            };
             let gd = dir.join(path.trim());
             let common = Some(match fs::read_to_string(gd.join("commondir")) {
                 Ok(c) => gd.join(c.trim_end_matches(['\n', '\r'])),
@@ -931,7 +965,9 @@ fn git_context(cwd: &Path) -> (String, String, String, String) {
             });
             (gd, common)
         };
-        let Ok(head) = fs::read_to_string(gitdir.join("HEAD")) else { continue };
+        let Ok(head) = fs::read_to_string(gitdir.join("HEAD")) else {
+            continue;
+        };
         let Some(common) = common else { continue };
         let project = project_name_from_common(&common).unwrap_or_else(|| {
             dir.file_name()
@@ -1581,10 +1617,14 @@ pub struct AddedClip {
     pub period: String,
     pub project: String,
     pub already_queued: bool,
+    pub revision: u64,
     pub safety: safety::SafetyReport,
 }
 
 pub fn add_clip_record(opts: AddOptions) -> Result<AddedClip, String> {
+    if opts.cmd.contains('\0') {
+        return Err("command contains a NUL byte".into());
+    }
     let run_dir = PathBuf::from(directory_identity(&opts.cwd));
     let (detected_project, repo, worktree, branch) = git_context(&run_dir);
     let project = opts.project.unwrap_or(detected_project);
@@ -1593,18 +1633,44 @@ pub fn add_clip_record(opts: AddOptions) -> Result<AddedClip, String> {
 
     let p = paths();
     let _lock = try_lock(&p)?;
-    let store = Store::try_load_active(&p)?;
+    let mut store = Store::try_load_active(&p)?;
     let ts = now();
     let period = local_ym(ts);
-    if let Some((_, dup)) = store.clips().rev().find(|(_, c)| {
-        c.pending()
-            && c.project() == project
-            && c.cmd() == opts.cmd
-            && c.group() == opts.group.as_deref()
-            && same_directory(c.cwd(), &cwd)
-    }) {
+    let duplicate = store
+        .clips()
+        .rev()
+        .find(|(_, c)| {
+            c.pending()
+                && c.project() == project
+                && c.cmd() == opts.cmd
+                && c.group() == opts.group.as_deref()
+                && same_directory(c.cwd(), &cwd)
+        })
+        .map(|(i, _)| i);
+    if let Some(i) = duplicate {
+        // A repeat request can tighten retention. It never extends an existing TTL.
+        let dup = store.clip(i);
+        let upgrade = opts.ephemeral && !dup.ephemeral();
+        let deadline = opts
+            .expires_at
+            .filter(|&t| dup.expires_at.is_none_or(|old| old <= 0.0 || t < old));
+        if upgrade || deadline.is_some() {
+            store.modify(i, |o| {
+                if upgrade {
+                    o.insert("ephemeral".into(), json!(true));
+                    workflow::redact_history(o);
+                }
+                if let Some(t) = deadline {
+                    o.insert("expires_at".into(), json!(t));
+                }
+                o.insert("updated_at".into(), json!(ts));
+            });
+            store.try_save(&p)?;
+        }
+        let dup = store.clip(i);
         return Ok(AddedClip {
             id: dup.id(),
+            revision: dup.revision(),
             display_id: dup.display_id(),
             period: dup.period().unwrap_or(period),
             project,
@@ -1653,13 +1719,14 @@ pub fn add_clip_record(opts: AddOptions) -> Result<AddedClip, String> {
     }
     workflow::event(clip.as_object_mut().unwrap(), "queued");
     clip.as_object_mut().unwrap().append(&mut origin());
-    store.append(&p, &serde_json::to_string(&clip).unwrap());
+    store.append(&p, &serde_json::to_string(&clip).unwrap())?;
     Ok(AddedClip {
         id,
         display_id,
         period,
         project,
         already_queued: false,
+        revision: 0,
         safety: report,
     })
 }
@@ -1773,24 +1840,7 @@ fn cmd_list(args: &[String]) {
         .collect();
     let shown = &shown[tail_start(shown.len(), limit)..];
     if a.flag("json") {
-        let vals: Vec<Value> = shown
-            .iter()
-            .map(|&(i, c)| {
-                let mut v = s.value(i);
-                if v.get("display_id").is_none() {
-                    v["display_id"] = json!(c.display_id());
-                }
-                if v.get("period").is_none() {
-                    if let Some(period) = c.period() {
-                        v["period"] = json!(period);
-                    }
-                }
-                if let Some(short) = c.short_id() {
-                    v["short_id"] = json!(short);
-                }
-                v
-            })
-            .collect();
+        let vals: Vec<Value> = shown.iter().map(|&(i, _)| s.public_value(i)).collect();
         emit(&(serde_json::to_string_pretty(&vals).unwrap() + "\n"));
         return;
     }
@@ -1846,7 +1896,7 @@ fn cmd_show(args: &[String]) {
         return;
     }
     let cur_period = current_period();
-    let val = s.value(i);
+    let val = s.public_value(i);
     let report = safety::analyze(c.cmd());
     let mut out = format!(
         "{} [{}] ({}{})\n",
@@ -1874,11 +1924,7 @@ fn cmd_show(args: &[String]) {
         out += &format!("  Note:     {}\n", c.note());
     }
     if report.risk != safety::RiskLevel::None {
-        out += &format!(
-            "  Risk:     {} ({})\n",
-            report.risk.as_str(),
-            report.reasons.join(", ")
-        );
+        out += &format!("  Risk:     {} ({})\n", report.risk.as_str(), report.reasons.join(", "));
     }
     if let Some(code) = val.get("exit_code").and_then(Value::as_i64) {
         out += &format!("  Exit:     {code}\n");
@@ -1974,8 +2020,13 @@ fn cmd_pull_mode(args: &[String], next: bool) {
         Some(id) => Store::load_active_and_ids(&p, &[id]),
         None => Store::load_active(&p),
     };
-    let caller_cwd = directory_identity(&std::env::current_dir().unwrap_or_else(|e| die(&format!("cannot determine current directory: {e}"))));
-    let selection_cwd = a.val("cwd").map(|dir| directory_identity(Path::new(dir))).unwrap_or_else(|| caller_cwd.clone());
+    let caller_cwd = directory_identity(
+        &std::env::current_dir().unwrap_or_else(|e| die(&format!("cannot determine current directory: {e}"))),
+    );
+    let selection_cwd = a
+        .val("cwd")
+        .map(|dir| directory_identity(Path::new(dir)))
+        .unwrap_or_else(|| caller_cwd.clone());
     let i = match a.pos.first() {
         Some(id) => s.find(id),
         None => {
@@ -2176,6 +2227,8 @@ fn cmd_stats(args: &[String]) {
     let failed = clips.iter().filter(|c| c.state() == "failed").count();
     out += &format!("Recorded outcomes: {succeeded} succeeded, {failed} failed (copies are handoffs)\n\n");
 
+    let analyzable = |c: &&Clip| !c.sensitive() && !c.ephemeral() && c.available_command().is_ok();
+    let clips: Vec<_> = clips.into_iter().filter(analyzable).collect();
     for (title, n) in [("Top programs (adds + copies):", 1), ("\nTop subcommands:", 2)] {
         out += title;
         out.push('\n');
@@ -2192,9 +2245,6 @@ fn cmd_stats(args: &[String]) {
     let mut order: Vec<String> = Vec::new();
     let mut shapes: HashMap<String, Vec<&Clip>> = HashMap::new();
     for c in &clips {
-        if c.sensitive() || c.ephemeral() || c.is_expired() || c.cmd() == "[redacted]" {
-            continue;
-        }
         let shape = normalize(c.cmd());
         shapes
             .entry(shape.clone())
@@ -2310,7 +2360,7 @@ fn cmd_doctor(args: &[String]) {
 
     let codex_cfg = home.join(".codex/config.toml");
     if let Ok(text) = fs::read_to_string(&codex_cfg) {
-        if text.contains(".agent-clip") || text.contains(&p.dir.to_string_lossy().as_ref()) {
+        if text.contains(".agent-clip") || text.contains(p.dir.to_string_lossy().as_ref()) {
             out += "  ok: ~/.codex/config.toml allows the clip store\n";
         } else {
             warnings += 1;
@@ -2341,7 +2391,8 @@ fn cmd_completions(args: &[String]) {
         usage_error("specify shell: zsh, bash, or fish")
     };
     let script = match shell {
-        "zsh" => r#"#compdef agent-clip
+        "zsh" => {
+            r#"#compdef agent-clip
 _agent_clip() {
   local -a cmds
   cmds=(
@@ -2374,8 +2425,10 @@ _agent_clip() {
   _describe 'command' cmds
 }
 compdef _agent_clip agent-clip
-"#,
-        "bash" => r#"_agent_clip_complete() {
+"#
+        }
+        "bash" => {
+            r#"_agent_clip_complete() {
   local cur="${COMP_WORDS[COMP_CWORD]}"
   local cmds="add ls show copy pull next run edit pick status wait done failed requeue restore replace archive mv-project projects stats focus herdr-sync mcp doctor completions"
   if [[ $COMP_CWORD -eq 1 ]]; then
@@ -2383,10 +2436,13 @@ compdef _agent_clip agent-clip
   fi
 }
 complete -F _agent_clip_complete agent-clip
-"#,
-        "fish" => r#"set -l cmds add ls show copy pull next run edit pick status wait done failed requeue restore replace archive mv-project projects stats focus herdr-sync mcp doctor completions
+"#
+        }
+        "fish" => {
+            r#"set -l cmds add ls show copy pull next run edit pick status wait done failed requeue restore replace archive mv-project projects stats focus herdr-sync mcp doctor completions
 complete -c agent-clip -f -n "not __fish_seen_subcommand_from $cmds" -a "$cmds"
-"#,
+"#
+        }
         other => usage_error(&format!("unsupported shell '{other}' (expected zsh, bash, or fish)")),
     };
     emit(script);

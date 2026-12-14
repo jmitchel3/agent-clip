@@ -58,7 +58,10 @@ impl WaiterGuard {
             .open(&tmp)
             .ok()?;
         // Readers can immediately discard malformed markers. Publish only complete JSON.
-        if f.write_all(payload.to_string().as_bytes()).and_then(|_| fs::rename(&tmp, &path)).is_err() {
+        if f.write_all(payload.to_string().as_bytes())
+            .and_then(|_| fs::rename(&tmp, &path))
+            .is_err()
+        {
             let _ = fs::remove_file(&tmp);
             return None;
         }

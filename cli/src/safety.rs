@@ -170,7 +170,9 @@ fn contains_git_force_push(lower: &str) -> bool {
     for seg in lower.split(['\n', ';', '&', '|']) {
         let toks: Vec<&str> = seg.split_whitespace().collect();
         if toks.windows(2).any(|w| w == ["git", "push"])
-            && toks.iter().any(|&t| t == "--force" || t == "-f" || t == "--force-with-lease")
+            && toks
+                .iter()
+                .any(|&t| t == "--force" || t == "-f" || t == "--force-with-lease")
         {
             return true;
         }
@@ -188,7 +190,10 @@ fn has_pipe_to_shell(lower: &str) -> bool {
         if fetches {
             for part in &parts[1..] {
                 let first = part.split_whitespace().find(|&w| w != "sudo" && w != "env");
-                if matches!(first, Some("sh" | "bash" | "zsh" | "/bin/sh" | "/bin/bash" | "/bin/zsh")) {
+                if matches!(
+                    first,
+                    Some("sh" | "bash" | "zsh" | "/bin/sh" | "/bin/bash" | "/bin/zsh")
+                ) {
                     return true;
                 }
             }
@@ -201,8 +206,18 @@ pub fn has_secret(text: &str) -> bool {
     if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
         return true;
     }
-    for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "github_pat_", "sk-ant-", "sk-proj-", "sk_live_", "xoxb-", "xoxp-"]
-    {
+    for prefix in [
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "github_pat_",
+        "sk-ant-",
+        "sk-proj-",
+        "sk_live_",
+        "xoxb-",
+        "xoxp-",
+    ] {
         if text.contains(prefix) {
             return true;
         }
@@ -210,7 +225,11 @@ pub fn has_secret(text: &str) -> bool {
     // AWS access key ID: AKIA + 16 uppercase alphanumeric chars
     for (idx, _) in text.match_indices("AKIA") {
         let rest = &text[idx + 4..];
-        if rest.len() >= 16 && rest.as_bytes()[..16].iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) {
+        if rest.len() >= 16
+            && rest.as_bytes()[..16]
+                .iter()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+        {
             return true;
         }
     }
@@ -233,9 +252,18 @@ pub fn has_secret(text: &str) -> bool {
             let val = v.trim_matches(|c| matches!(c, '\'' | '"' | ';' | ','));
             if val.len() >= 6
                 && !val.starts_with('$')
-                && ["PASSWORD", "PASSWD", "SECRET", "API_KEY", "APIKEY", "ACCESS_TOKEN", "AUTH_TOKEN", "PRIVATE_KEY"]
-                    .iter()
-                    .any(|p| ku.contains(p))
+                && [
+                    "PASSWORD",
+                    "PASSWD",
+                    "SECRET",
+                    "API_KEY",
+                    "APIKEY",
+                    "ACCESS_TOKEN",
+                    "AUTH_TOKEN",
+                    "PRIVATE_KEY",
+                ]
+                .iter()
+                .any(|p| ku.contains(p))
             {
                 return true;
             }
@@ -263,7 +291,7 @@ pub fn scrub_output(raw: &str) -> String {
             match chars.peek() {
                 Some('[') => {
                     chars.next();
-                    while let Some(n) = chars.next() {
+                    for n in chars.by_ref() {
                         if ('@'..='~').contains(&n) {
                             break;
                         }
@@ -290,7 +318,17 @@ pub fn scrub_output(raw: &str) -> String {
     // Scrub known secret token prefixes
     let mut out = clean;
     for prefix in [
-        "ghp_", "gho_", "ghu_", "ghs_", "github_pat_", "sk-ant-", "sk-proj-", "sk_live_", "xoxb-", "xoxp_", "AKIA",
+        "ghp_",
+        "gho_",
+        "ghu_",
+        "ghs_",
+        "github_pat_",
+        "sk-ant-",
+        "sk-proj-",
+        "sk_live_",
+        "xoxb-",
+        "xoxp_",
+        "AKIA",
     ] {
         out = redact_prefixed_tokens(&out, prefix);
     }
@@ -324,7 +362,7 @@ fn redact_prefixed_tokens(s: &str, prefix: &str) -> String {
 
 fn redact_bearer(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let lower = s.to_lowercase();
+    let lower = s.to_ascii_lowercase();
     let mut i = 0;
     while let Some(rel) = lower[i..].find("bearer ") {
         let start = i + rel;
@@ -364,7 +402,11 @@ pub fn parse_duration_secs(spec: &str) -> Result<f64, String> {
     if !n.is_finite() || n <= 0.0 {
         return Err(format!("duration must be positive: '{spec}'"));
     }
-    Ok(n * mult)
+    let seconds = n * mult;
+    if std::time::Duration::try_from_secs_f64(seconds).is_err() {
+        return Err(format!("duration out of range: '{spec}'"));
+    }
+    Ok(seconds)
 }
 
 #[cfg(test)]

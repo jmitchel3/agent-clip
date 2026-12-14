@@ -32,8 +32,12 @@ const MAX_CAPTURE_BYTES: usize = 8192;
 fn reviewed(s: &Store, expected: &Clip) -> usize {
     let i = s.reviewed_index(expected.review_key()).unwrap_or_else(|e| die(&e));
     let c = s.clip(i);
-    if c.cmd != expected.cmd || c.cwd() != expected.cwd() || c.project() != expected.project()
-        || c.group() != expected.group() || c.note() != expected.note() || c.archived() != expected.archived()
+    if c.cmd != expected.cmd
+        || c.cwd() != expected.cwd()
+        || c.project() != expected.project()
+        || c.group() != expected.group()
+        || c.note() != expected.note()
+        || c.archived() != expected.archived()
         || c.state() != expected.state()
     {
         die("clip changed since review; review the new command first");
@@ -139,18 +143,19 @@ pub fn cmd_run(args: &[String]) {
                                 && a.val("group").is_none_or(|g| c.group() == Some(g))
                         })
                         .collect();
-                    let shown: Vec<_> = matching.iter().copied().filter(|(_,c)| blockers.is_ready(c)).collect();
+                    let shown: Vec<_> = matching.iter().copied().filter(|(_, c)| blockers.is_ready(c)).collect();
                     let pick = if group_mode {
                         shown
                             .iter()
                             .filter(|(_, c)| c.state() != "succeeded")
                             .min_by_key(|(_, c)| c.id())
                     } else {
-                        shown
-                            .iter()
-                            .rev()
-                            .find(|(_, c)| c.pending())
-                            .or_else(|| shown.iter().rev().find(|(_, c)| matches!(c.state(), "copied" | "inserted")))
+                        shown.iter().rev().find(|(_, c)| c.pending()).or_else(|| {
+                            shown
+                                .iter()
+                                .rev()
+                                .find(|(_, c)| matches!(c.state(), "copied" | "inserted"))
+                        })
                     }
                     .map(|&(i, _)| i);
                     match pick {
@@ -235,7 +240,10 @@ pub fn cmd_run(args: &[String]) {
             let cmd = require_ready(&s, i).to_owned();
             if let Some(dir) = &run_dir {
                 if !dir.is_dir() {
-                    die(&format!("target directory unavailable: {} (use --no-cd to run here explicitly)", dir.display()));
+                    die(&format!(
+                        "target directory unavailable: {} (use --no-cd to run here explicitly)",
+                        dir.display()
+                    ));
                 }
             }
             s.record_delivery(i, "inserted");
@@ -303,7 +311,11 @@ fn confirm_on_tty(clip: &Clip, cmd: &str, no_cd: bool) -> Confirm {
     let agent = clip.agent();
     let note = clip.note();
     let group = clip.group();
-    let cwd = if no_cd { "(current directory, --no-cd)" } else { clip.cwd() };
+    let cwd = if no_cd {
+        "(current directory, --no-cd)"
+    } else {
+        clip.cwd()
+    };
     let report = safety::analyze(cmd);
     let mut tty = OpenOptions::new()
         .read(true)
@@ -311,7 +323,10 @@ fn confirm_on_tty(clip: &Clip, cmd: &str, no_cd: bool) -> Confirm {
         .open("/dev/tty")
         .unwrap_or_else(|e| die(&format!("run requires an interactive terminal: {e}")));
 
-    let _ = writeln!(tty, "\n\x1b[1magent-clip {display_label}\x1b[0m [{project}] · agent: {agent}");
+    let _ = writeln!(
+        tty,
+        "\n\x1b[1magent-clip {display_label}\x1b[0m [{project}] · agent: {agent}"
+    );
     if let Some(g) = group {
         let _ = writeln!(tty, "  group: {g}");
     }
@@ -342,7 +357,13 @@ fn confirm_on_tty(clip: &Clip, cmd: &str, no_cd: bool) -> Confirm {
         if report.control_chars {
             let escaped: String = line
                 .chars()
-                .flat_map(|c| if c.is_control() { c.escape_default().collect::<Vec<_>>() } else { vec![c] })
+                .flat_map(|c| {
+                    if c.is_control() {
+                        c.escape_default().collect::<Vec<_>>()
+                    } else {
+                        vec![c]
+                    }
+                })
                 .collect();
             let _ = writeln!(tty, "  {escaped}");
         } else {
@@ -398,9 +419,9 @@ fn run_in_pty(cmd: &str, cwd: Option<&Path>, capture: bool) -> (i32, String) {
     let tty_fd = OpenOptions::new().read(true).write(true).open("/dev/tty").ok();
 
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    let has_tty = tty_fd.as_ref().is_some_and(|f| {
-        unsafe { libc::ioctl(f.as_raw_fd(), libc::TIOCGWINSZ, &mut ws) == 0 }
-    });
+    let has_tty = tty_fd
+        .as_ref()
+        .is_some_and(|f| unsafe { libc::ioctl(f.as_raw_fd(), libc::TIOCGWINSZ, &mut ws) == 0 });
     if !has_tty {
         // Non-TTY fallback (e.g. automated tests with --yes).
         let mut c = Command::new(&shell);
@@ -438,7 +459,11 @@ fn run_in_pty(cmd: &str, cwd: Option<&Path>, capture: bool) -> (i32, String) {
         libc::forkpty(
             &mut master,
             std::ptr::null_mut(),
-            if saved_termios { &mut orig_termios } else { std::ptr::null_mut() },
+            if saved_termios {
+                &mut orig_termios
+            } else {
+                std::ptr::null_mut()
+            },
             &mut ws,
         )
     };
@@ -448,7 +473,10 @@ fn run_in_pty(cmd: &str, cwd: Option<&Path>, capture: bool) -> (i32, String) {
     if pid == 0 {
         // The directory may disappear between confirmation and fork. Never fall
         // through to the caller's working directory. Only use async-signal-safe calls.
-        if c_dir.as_ref().is_some_and(|dir| unsafe { libc::chdir(dir.as_ptr()) } != 0) {
+        if c_dir
+            .as_ref()
+            .is_some_and(|dir| unsafe { libc::chdir(dir.as_ptr()) } != 0)
+        {
             let message = b"agent-clip: cannot enter target directory\n";
             unsafe {
                 libc::write(libc::STDERR_FILENO, message.as_ptr().cast(), message.len());
@@ -481,11 +509,12 @@ fn run_in_pty(cmd: &str, cwd: Option<&Path>, capture: bool) -> (i32, String) {
                 unsafe { libc::ioctl(master, libc::TIOCSWINSZ, &nws) };
             }
         }
-        let [output_ready, input_ready] = match super::watch::readable([master, tfd], std::time::Duration::from_millis(100)) {
-            Ok(ready) => ready,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        };
+        let [output_ready, input_ready] =
+            match super::watch::readable([master, tfd], std::time::Duration::from_millis(100)) {
+                Ok(ready) => ready,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
         if output_ready {
             let n = unsafe { libc::read(master, buf.as_mut_ptr().cast(), buf.len()) };
             if n <= 0 {

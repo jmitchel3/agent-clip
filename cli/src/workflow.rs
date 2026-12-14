@@ -3,7 +3,7 @@
 
 use super::{
     current_period, detect_agent, die, emit, file_stamp, lock, now, parse, paths, safety, usage_error, waiters, watch,
-    Args, Store,
+    Args, ReviewKey, Store,
 };
 use serde_json::{json, Map, Value};
 use std::io::{self, IsTerminal, Read};
@@ -65,6 +65,54 @@ fn state(o: &Map<String, Value>) -> &str {
     })
 }
 
+fn clear_attempt(o: &mut Map<String, Value>, mut previous: Option<&mut Value>) {
+    for key in [
+        "exit_code",
+        "completed_at",
+        "duration_ms",
+        "output_tail",
+        "user_note",
+        "edited",
+    ] {
+        if let Some(value) = o.remove(key) {
+            if let Some(ref mut entry) = previous {
+                entry[key] = value;
+            }
+        }
+    }
+}
+
+fn redact_fields(o: &mut Map<String, Value>) {
+    if o.contains_key("cmd") {
+        o.insert("cmd".into(), json!("[redacted]"));
+    }
+    for key in ["output_tail", "note", "user_note"] {
+        o.remove(key);
+    }
+}
+
+pub fn redact_history(o: &mut Map<String, Value>) {
+    fn scrub(v: &mut Value) {
+        match v {
+            Value::Array(entries) => entries.iter_mut().for_each(scrub),
+            Value::Object(obj) => {
+                redact_fields(obj);
+                obj.values_mut().for_each(scrub);
+            }
+            _ => {}
+        }
+    }
+    if let Some(history) = o.get_mut("history") {
+        scrub(history);
+    }
+}
+
+pub fn redact(o: &mut Map<String, Value>) {
+    redact_fields(o);
+    redact_history(o);
+    o.insert("redacted".into(), json!(true));
+}
+
 pub fn set_outcome(s: &mut Store, i: usize, code: i64) -> bool {
     set_outcome_with_details(s, i, code, OutcomeDetails::default())
 }
@@ -72,19 +120,15 @@ pub fn set_outcome(s: &mut Store, i: usize, code: i64) -> bool {
 pub fn set_outcome_with_details(s: &mut Store, i: usize, code: i64, details: OutcomeDetails) -> bool {
     let outcome = if code == 0 { "succeeded" } else { "failed" };
     let old = s.value(i);
-    let has_extra = details.duration_ms.is_some()
-        || details.output_tail.is_some()
-        || details.user_note.is_some()
-        || details.edited;
-    if !has_extra
-        && s.clip(i).state() == outcome
-        && old.get("exit_code").and_then(Value::as_i64) == Some(code)
-    {
+    let has_extra =
+        details.duration_ms.is_some() || details.output_tail.is_some() || details.user_note.is_some() || details.edited;
+    if !has_extra && s.clip(i).state() == outcome && old.get("exit_code").and_then(Value::as_i64) == Some(code) {
         return false;
     }
     s.modify(i, |o| {
         let at = now();
         let mut entry = json!({"ts": at, "action": outcome, "from": state(o), "to": outcome, "exit_code": code});
+        clear_attempt(o, None);
         if let Some(ms) = details.duration_ms {
             entry["duration_ms"] = json!(ms);
             o.insert("duration_ms".into(), json!(ms));
@@ -106,8 +150,7 @@ pub fn set_outcome_with_details(s: &mut Store, i: usize, code: i64, details: Out
         o.insert("completed_at".into(), json!(at));
         o.insert("updated_at".into(), json!(at));
         if o.get("ephemeral").and_then(Value::as_bool) == Some(true) {
-            o.insert("cmd".into(), json!("[redacted]"));
-            o.insert("redacted".into(), json!(true));
+            redact(o);
         }
     });
     true
@@ -115,9 +158,18 @@ pub fn set_outcome_with_details(s: &mut Store, i: usize, code: i64, details: Out
 
 pub fn replace_clip(s: &mut Store, i: usize, cmd: &str, note: Option<&str>) {
     let report = safety::analyze(cmd);
+    let expired = s.clip(i).is_expired();
+    let redact_old = expired || s.clip(i).redacted();
     s.modify(i, |o| {
         let at = now();
-        let revision = json!({
+        if redact_old {
+            redact(o);
+        }
+        if expired {
+            // A replacement supplies new text. Its predecessor's deadline has elapsed.
+            o.remove("expires_at");
+        }
+        let mut revision = json!({
             "ts": at, "action": "replace", "from": state(o), "to": "queued",
             "cmd": o.get("cmd").cloned().unwrap_or(Value::Null),
             "note": o.get("note").cloned().unwrap_or(Value::Null),
@@ -125,7 +177,11 @@ pub fn replace_clip(s: &mut Store, i: usize, cmd: &str, note: Option<&str>) {
             "exit_code": o.get("exit_code").cloned().unwrap_or(Value::Null),
             "completed_at": o.get("completed_at").cloned().unwrap_or(Value::Null)
         });
+        clear_attempt(o, Some(&mut revision));
         append_event(o, revision);
+        if o.get("ephemeral").and_then(Value::as_bool) == Some(true) {
+            redact_history(o);
+        }
         bump_revision(o);
         o.insert("cmd".into(), json!(cmd));
         if let Some(note) = note {
@@ -144,10 +200,6 @@ pub fn replace_clip(s: &mut Store, i: usize, cmd: &str, note: Option<&str>) {
         o.insert("status".into(), json!("queued"));
         o.insert("archived".into(), json!(false));
         o.insert("updated_at".into(), json!(at));
-        o.remove("exit_code");
-        o.remove("completed_at");
-        o.remove("duration_ms");
-        o.remove("output_tail");
         o.remove("redacted");
     });
 }
@@ -176,12 +228,12 @@ pub fn archive_clip(s: &mut Store, i: usize) -> bool {
 }
 
 pub fn requeue_clip(s: &mut Store, i: usize) -> bool {
-    if s.clip(i).pending() && !s.clip(i).archived() {
+    if s.clip(i).pending() || s.clip(i).available_command().is_err() {
         return false;
     }
     s.modify(i, |o| {
         let at = now();
-        let entry = json!({
+        let mut entry = json!({
             "ts": at,
             "action": "requeue",
             "from": state(o),
@@ -190,13 +242,12 @@ pub fn requeue_clip(s: &mut Store, i: usize) -> bool {
             "exit_code": o.get("exit_code").cloned().unwrap_or(Value::Null),
             "completed_at": o.get("completed_at").cloned().unwrap_or(Value::Null)
         });
+        clear_attempt(o, Some(&mut entry));
         append_event(o, entry);
         bump_revision(o);
         o.insert("archived".into(), json!(false));
         o.insert("status".into(), json!("queued"));
         o.insert("updated_at".into(), json!(at));
-        o.remove("exit_code");
-        o.remove("completed_at");
     });
     true
 }
@@ -227,24 +278,22 @@ pub fn restore_clip(s: &mut Store, i: usize) -> bool {
 fn print_status(s: &Store, i: usize, as_json: bool) {
     let c = s.clip(i);
     if as_json {
-        let mut value = s.value(i);
-        value["status"] = json!(c.state());
-        value["archived"] = json!(c.archived());
-        if value.get("display_id").is_none() {
-            value["display_id"] = json!(c.display_id());
-        }
-        if value.get("period").is_none() {
-            if let Some(period) = c.period() {
-                value["period"] = json!(period);
-            }
-        }
-        if let Some(short) = c.short_id() {
-            value["short_id"] = json!(short);
-        }
+        let value = s.public_value(i);
         emit(&format!("{}\n", serde_json::to_string_pretty(&value).unwrap()));
     } else {
         let archived = if c.archived() { " (archived)" } else { "" };
-        emit(&format!("{} {}{archived}\n", c.label_with_short(), c.state()));
+        let availability = if c.is_expired() {
+            " (expired)"
+        } else if c.redacted() {
+            " (redacted)"
+        } else {
+            ""
+        };
+        emit(&format!(
+            "{} {}{archived}{availability}\n",
+            c.label_with_short(),
+            c.state()
+        ));
     }
 }
 
@@ -255,9 +304,70 @@ pub fn cmd_status(args: &[String]) {
     print_status(&s, s.find(id), a.flag("json"));
 }
 
-/// Event-driven wait via macOS kqueue; never acquires the writer lock so humans are never blocked.
+/// Bind a wait to the revision visible when the request was accepted, even if
+/// an MCP worker is scheduled after a following replacement.
+pub struct WaitRequest {
+    pub key: ReviewKey,
+    pub timeout: Duration,
+    pub agent: String,
+}
+
+impl WaitRequest {
+    pub fn wait(self) -> Result<(Store, usize, bool), String> {
+        let p = paths();
+        let started = Instant::now();
+        let mut watcher = watch::StoreWatch::new(&p.dir, &p.store).ok();
+        let mut marker = None;
+        loop {
+            let observed = file_stamp(&p.store);
+            let s = Store::try_load_for_canonical_id(&p, self.key.id)?;
+            let i = s.reviewed_index(self.key)?;
+            let c = s.clip(i);
+            if c.archived() || matches!(c.state(), "succeeded" | "failed") || c.available_command().is_err() {
+                return Ok((s, i, false));
+            }
+            let remaining = self.timeout.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+                return Ok((s, i, true));
+            }
+            let delay = c
+                .expires_at
+                .filter(|&t| t > 0.0)
+                .and_then(|t| Duration::try_from_secs_f64((t - now()).max(0.0)).ok())
+                .map_or(remaining, |ttl| ttl.min(remaining));
+            if marker.is_none() {
+                marker = waiters::WaiterGuard::register(&p.dir, self.key.id, &self.agent, remaining.as_secs_f64());
+            }
+            drop(s);
+            let since = Instant::now();
+            while file_stamp(&p.store) == observed {
+                let left = delay.saturating_sub(since.elapsed());
+                if left.is_zero() {
+                    break;
+                }
+                if let Some(w) = watcher.as_mut() {
+                    if w.wait(Some(left)).is_err() {
+                        watcher = None;
+                    }
+                } else {
+                    thread::sleep(left.min(Duration::from_millis(250)));
+                }
+            }
+        }
+    }
+}
+
 pub fn cmd_wait(args: &[String]) {
-    let a = parse(args, &[("", "timeout", true), ("", "json", false), ("", "agent", true)], false);
+    let a = parse(
+        args,
+        &[
+            ("", "timeout", true),
+            ("", "json", false),
+            ("", "agent", true),
+            ("", "revision", true),
+        ],
+        false,
+    );
     let id = required_id(&a);
     let seconds: f64 = a
         .val("timeout")
@@ -266,69 +376,34 @@ pub fn cmd_wait(args: &[String]) {
         .unwrap_or_else(|_| usage_error("--timeout must be a finite, nonnegative number of seconds"));
     let timeout = Duration::try_from_secs_f64(seconds)
         .unwrap_or_else(|_| usage_error("--timeout must be a finite, nonnegative number of seconds"));
-    let p = paths();
     let agent = a
         .val("agent")
         .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| detect_agent());
-    let (canonical_id, display_label) = {
-        let s = Store::load_for_ids(&p, &[id]);
-        let i = s.find(id);
-        let c = s.clip(i);
-        let cur_period = current_period();
-        (c.id(), c.label(&cur_period))
+        .unwrap_or_else(|| detect_agent())
+        .to_owned();
+    let mut key = {
+        let s = Store::load_for_ids(&paths(), &[id]);
+        s.clip(s.find(id)).review_key()
     };
-    let _waiter = waiters::WaiterGuard::register(&p.dir, canonical_id, agent, seconds);
-    let started = Instant::now();
-    let mut watcher = watch::StoreWatch::new(&p.dir, &p.store).ok();
-    let mut last_stamp = None;
-    let mut first = true;
-    loop {
-        let stamp = file_stamp(&p.store);
-        if first || stamp != last_stamp {
-            first = false;
-            last_stamp = stamp;
-            let s = Store::load_for_canonical_id(&p, canonical_id);
-            let i = s
-                .find_canonical(canonical_id)
-                .unwrap_or_else(|| die(&format!("no clip with id {id}")));
-            let c = s.clip(i);
-            if c.archived() || c.state() == "failed" {
-                print_status(&s, i, a.flag("json"));
-                drop(_waiter);
-                exit(1);
-            }
-            if c.state() == "succeeded" {
-                print_status(&s, i, a.flag("json"));
-                return;
-            }
-            let remaining = timeout.saturating_sub(started.elapsed());
-            if remaining.is_zero() {
-                print_status(&s, i, a.flag("json"));
-                eprintln!("agent-clip: timed out waiting for {display_label}");
-                drop(_waiter);
-                exit(124);
-            }
-        }
-        let remaining = timeout.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            let s = Store::load_for_canonical_id(&p, canonical_id);
-            let i = s
-                .find_canonical(canonical_id)
-                .unwrap_or_else(|| die(&format!("no clip with id {id}")));
-            print_status(&s, i, a.flag("json"));
-            eprintln!("agent-clip: timed out waiting for {display_label}");
-            drop(_waiter);
-            exit(124);
-        }
-        match watcher.as_mut() {
-            Some(w) => {
-                if w.wait(Some(remaining)).is_err() {
-                    thread::sleep(remaining.min(Duration::from_millis(250)));
-                }
-            }
-            None => thread::sleep(remaining.min(Duration::from_millis(250))),
-        }
+    if let Some(r) = a.val("revision") {
+        key.revision = r
+            .parse()
+            .unwrap_or_else(|_| usage_error("--revision must be a nonnegative integer"));
+    }
+    let (s, i, timed_out) = WaitRequest { key, agent, timeout }.wait().unwrap_or_else(|e| die(&e));
+    if a.flag("json") {
+        let mut value = s.public_value(i);
+        value["timed_out"] = json!(timed_out);
+        emit(&format!("{}\n", serde_json::to_string_pretty(&value).unwrap()));
+    } else {
+        print_status(&s, i, false);
+    }
+    if timed_out {
+        eprintln!("agent-clip: timed out waiting for {}", s.clip(i).label_with_short());
+        exit(124);
+    }
+    if s.clip(i).archived() || s.clip(i).state() != "succeeded" {
+        exit(1);
     }
 }
 
@@ -363,11 +438,12 @@ fn complete(args: &[String], failed: bool) {
     });
     let p = paths();
     let _lock = lock(&p);
-    let mut s = Store::load_for_ids(&p, &[id]);
+    let mut s = Store::load_active_and_ids(&p, &[id]);
     let i = s.find(id);
     if expected.is_some_and(|revision| revision != s.clip(i).revision()) {
         die("clip changed since it was loaded; this result was not recorded");
     }
+    super::require_ready(&s, i);
     let details = OutcomeDetails {
         duration_ms,
         output_tail: None,
@@ -401,6 +477,11 @@ fn maintenance(args: &[String], requeue: bool) {
     let mut targets: Vec<usize> = a.pos.iter().map(|id| s.find(id)).collect();
     targets.sort_unstable();
     targets.dedup();
+    if requeue {
+        for &i in &targets {
+            s.clip(i).available_command().unwrap_or_else(|e| die(e));
+        }
+    }
     let mut count = 0;
     for i in targets {
         let changed = if requeue {
@@ -439,6 +520,9 @@ pub fn cmd_replace(args: &[String]) {
         .unwrap_or_else(|e| die(&format!("cannot read stdin: {e}")));
     // Match add: remove heredoc boundary newlines, preserving all internal bytes and spaces.
     let cmd = text.trim_matches('\n');
+    if cmd.contains('\0') {
+        die("command contains a NUL byte");
+    }
     if super::py_strip(cmd).is_empty() {
         die("empty command");
     }
