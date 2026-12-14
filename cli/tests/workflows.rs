@@ -521,6 +521,26 @@ fn run_reports_signalled_non_tty_children_and_rejects_nul_before_delivery() {
 }
 
 #[test]
+fn capture_drains_both_streams_and_limits_only_the_stored_tail() {
+    let s = Sandbox::new("run-streams");
+    let command = r#"printf '%0100000d\n' 0 >&2; printf 'unchanged\n'; printf 'Bearer   %09000d\nlast line\n' 1 >&2"#;
+    s.out(&["add"], command);
+    let output = s
+        .command(&s.cwd, &["run", "1", "--yes", "--capture"])
+        .env("SHELL", "/bin/sh")
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"unchanged\n");
+    assert!(output.stderr.len() > 109000);
+    let clip = s.status("1");
+    let tail = clip["output_tail"].as_str().unwrap();
+    assert!(tail.contains("unchanged\n[long line omitted]"));
+    assert!(tail.ends_with("Bearer   <redacted>\nlast line"));
+    assert!(!tail.contains("0000"));
+}
+
+#[test]
 fn run_captures_scrubbed_output_and_duration() {
     let s = Sandbox::new("run-capture");
     s.out(&["add", "-p", "demo"], "echo hello ghp_1234567890abcdef");

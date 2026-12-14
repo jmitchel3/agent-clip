@@ -254,6 +254,14 @@ class TerminalTests(unittest.TestCase):
         self.assertEqual(status, 0, output)
         self.assertIn("hello world", self.status()["output_tail"])
 
+    def test_capture_keeps_only_scrubbed_tail_across_pty_reads(self):
+        self.cli("add", text=r"printf 'Bearer %09000d\nlast line\n' 1")
+        term = self.terminal("run", "@1", "--yes", "--capture")
+        code, output = term.finish()
+        self.assertEqual(code, 0, output[-100:])
+        self.assertIn(b"0" * 8999, output)
+        self.assertEqual(self.status()["output_tail"], "Bearer <redacted>\nlast line")
+
     def test_run_inside_pty(self):
         self.cli("add", text="test -t 1 && printf done")
         term = self.terminal("run", "@1", "--capture")

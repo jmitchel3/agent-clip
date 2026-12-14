@@ -202,35 +202,78 @@ fn has_pipe_to_shell(lower: &str) -> bool {
     false
 }
 
+const TOKEN_PREFIXES: &[&str] = &[
+    "ghp_",
+    "gho_",
+    "ghu_",
+    "ghs_",
+    "github_pat_",
+    "sk-ant-",
+    "sk-proj-",
+    "sk_live_",
+    "xoxb-",
+    "xoxp-",
+    "glpat-",
+    "npm_",
+    "pypi-",
+    "AIza",
+];
+
+fn private_assignment(key: &str) -> bool {
+    let upper = key.to_ascii_uppercase();
+    [
+        "PASSWORD",
+        "PASSWD",
+        "SECRET",
+        "API_KEY",
+        "APIKEY",
+        "ACCESS_TOKEN",
+        "AUTH_TOKEN",
+        "PRIVATE_KEY",
+    ]
+    .iter()
+    .any(|name| upper.contains(name))
+}
+
+fn embedded_credentials(text: &str) -> bool {
+    text.split_whitespace().any(|word| {
+        word.split_once("://")
+            .and_then(|(_, rest)| rest.split(['/', '?', '#']).next())
+            .is_some_and(|host| host.contains('@') && host.contains(':'))
+    }) || text.to_ascii_lowercase().split("authorization:").skip(1).any(|value| {
+        let Some(rest) = value.trim_start().strip_prefix("basic ") else {
+            return false;
+        };
+        rest.trim_start()
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+            .count()
+            >= 8
+    })
+}
+
 pub fn has_secret(text: &str) -> bool {
     if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
         return true;
     }
-    for prefix in [
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "github_pat_",
-        "sk-ant-",
-        "sk-proj-",
-        "sk_live_",
-        "xoxb-",
-        "xoxp-",
-    ] {
-        if text.contains(prefix) {
-            return true;
-        }
+    if TOKEN_PREFIXES.iter().any(|prefix| text.contains(prefix)) || embedded_credentials(text) {
+        return true;
     }
-    // AWS access key ID: AKIA + 16 uppercase alphanumeric chars
-    for (idx, _) in text.match_indices("AKIA") {
-        let rest = &text[idx + 4..];
-        if rest.len() >= 16
-            && rest.as_bytes()[..16]
-                .iter()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-        {
-            return true;
+    for prefix in ["AKIA", "ASIA", "sk-"] {
+        for (idx, _) in text.match_indices(prefix) {
+            if prefix == "sk-" && text[..idx].ends_with(|c: char| c.is_ascii_alphanumeric()) {
+                continue;
+            }
+            let rest = &text[idx + prefix.len()..];
+            if rest.len() >= 16
+                && rest.as_bytes()[..16].iter().all(|b| {
+                    b.is_ascii_uppercase()
+                        || b.is_ascii_digit()
+                        || (prefix == "sk-" && (b.is_ascii_lowercase() || matches!(b, b'-' | b'_')))
+                })
+            {
+                return true;
+            }
         }
     }
     // Bearer <long-token>
@@ -250,23 +293,8 @@ pub fn has_secret(text: &str) -> bool {
     // KEY=value assignments with sensitive names
     for tok in text.split_whitespace() {
         if let Some((k, v)) = tok.split_once('=') {
-            let ku = k.to_ascii_uppercase();
             let val = v.trim_matches(|c| matches!(c, '\'' | '"' | ';' | ','));
-            if val.len() >= 6
-                && !val.starts_with('$')
-                && [
-                    "PASSWORD",
-                    "PASSWD",
-                    "SECRET",
-                    "API_KEY",
-                    "APIKEY",
-                    "ACCESS_TOKEN",
-                    "AUTH_TOKEN",
-                    "PRIVATE_KEY",
-                ]
-                .iter()
-                .any(|p| ku.contains(p))
-            {
+            if val.len() >= 6 && !val.starts_with('$') && private_assignment(k) {
                 return true;
             }
         }
@@ -295,8 +323,69 @@ pub fn review_line(text: &str) -> String {
     out
 }
 
-/// Strip ANSI escape sequences and scrub common secrets before storing captured command output.
-pub fn scrub_output(raw: &str) -> String {
+/// Scrub complete lines before applying the byte limit. This keeps the
+/// recognizer's context even when a prefix straddles two PTY reads or would
+/// fall just outside the tail. Never buffer an unbounded unterminated line.
+#[derive(Default)]
+pub struct Capture {
+    pending: Vec<u8>,
+    oversized: bool,
+    private_key: bool,
+    tail: String,
+}
+
+impl Capture {
+    const LIMIT: usize = 8192;
+
+    pub fn push(&mut self, bytes: &[u8]) {
+        for part in bytes.split_inclusive(|b| *b == b'\n') {
+            if self.pending.len() + part.len() > 4 * Self::LIMIT {
+                self.oversized = true;
+            } else if !self.oversized {
+                self.pending.extend_from_slice(part);
+            }
+            if part.ends_with(b"\n") {
+                self.finish_line();
+            }
+        }
+    }
+
+    fn finish_line(&mut self) {
+        let clean = without_ansi(&String::from_utf8_lossy(&self.pending));
+        let begin = clean.contains("-----BEGIN ") && clean.contains("PRIVATE KEY-----");
+        let end = clean.contains("-----END ") && clean.contains("PRIVATE KEY-----");
+        if self.private_key || begin || end {
+            if !self.private_key {
+                self.tail.push_str("<redacted>\n");
+            }
+            self.private_key = !end;
+        } else if self.oversized {
+            self.tail.push_str("[long line omitted]\n");
+        } else {
+            self.tail.push_str(&scrub_output(&clean));
+        }
+        self.pending.clear();
+        self.oversized = false;
+        if self.tail.len() > 2 * Self::LIMIT {
+            Self::trim_tail(&mut self.tail);
+        }
+    }
+
+    pub fn trim_tail(text: &mut String) {
+        let start = text.len().saturating_sub(Self::LIMIT);
+        text.drain(..text.ceil_char_boundary(start));
+    }
+
+    pub fn finish(mut self) -> String {
+        if !self.pending.is_empty() || self.oversized {
+            self.finish_line();
+        }
+        Self::trim_tail(&mut self.tail);
+        self.tail
+    }
+}
+
+fn without_ansi(raw: &str) -> String {
     // Strip ANSI CSI / OSC sequences first
     let mut clean = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
@@ -329,26 +418,31 @@ pub fn scrub_output(raw: &str) -> String {
         }
     }
 
-    // Scrub known secret token prefixes
-    let mut out = clean;
-    for prefix in [
-        "ghp_",
-        "gho_",
-        "ghu_",
-        "ghs_",
-        "github_pat_",
-        "sk-ant-",
-        "sk-proj-",
-        "sk_live_",
-        "xoxb-",
-        "xoxp_",
-        "AKIA",
-    ] {
-        out = redact_prefixed_tokens(&out, prefix);
+    clean
+}
+
+// Omit the entire line for values whose boundaries may be quoted or contain
+// whitespace. Leave the actual command's stdout and stderr untouched.
+fn scrub_output(line: &str) -> String {
+    if embedded_credentials(line)
+        || line
+            .split_whitespace()
+            .any(|word| word.split_once('=').is_some_and(|(key, _)| private_assignment(key)))
+    {
+        return if line.ends_with('\n') {
+            "<redacted>\n"
+        } else {
+            "<redacted>"
+        }
+        .into();
     }
-    // Scrub Bearer tokens
-    out = redact_bearer(&out);
-    out
+    let mut out = line.to_string();
+    for prefix in TOKEN_PREFIXES.iter().copied().chain(["AKIA", "ASIA", "sk-"]) {
+        if out.contains(prefix) {
+            out = redact_prefixed_tokens(&out, prefix);
+        }
+    }
+    redact_bearer(&out)
 }
 
 fn redact_prefixed_tokens(s: &str, prefix: &str) -> String {
@@ -359,9 +453,9 @@ fn redact_prefixed_tokens(s: &str, prefix: &str) -> String {
         let after = &rest[pos + prefix.len()..];
         let tok_len = after
             .bytes()
-            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'+' | b'/' | b'='))
             .count();
-        if tok_len >= 8 {
+        if tok_len >= 8 && !(prefix == "sk-" && rest[..pos].ends_with(|c: char| c.is_ascii_alphanumeric())) {
             out.push_str(prefix);
             out.push_str("<redacted>");
             rest = &after[tok_len..];
@@ -430,6 +524,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn captured_output_is_scrubbed_before_truncation() {
+        let sample = concat!(
+            "OK\nPASSWORD=\"a word with spaces\"\n",
+            "-----BEGIN TEST PRIVATE KEY-----\nthree lines\n-----END TEST PRIVATE KEY-----\n",
+            "https://user:example@invalid.local/path\nAuthorization: Basic aaaa1111\n",
+            "glpat-example1234\nnpm_example1234\nxoxp-example1234\n",
+            "Bearer   0123456789abcdef\nlast line"
+        );
+        for size in [1, 7, 23, 4096] {
+            let mut capture = Capture::default();
+            for part in sample.as_bytes().chunks(size) {
+                capture.push(part);
+            }
+            let text = capture.finish();
+            assert!(text.starts_with("OK\n") && text.ends_with("last line"));
+            for value in ["spaces", "three lines", "aaaa1111", "example", "012345"] {
+                assert!(!text.contains(value), "{value} in captured output");
+            }
+        }
+        let mut capture = Capture::default();
+        capture.push(format!("Bearer {}\n", "x".repeat(9000)).as_bytes());
+        assert_eq!(capture.finish(), "Bearer <redacted>\n");
+        let mut capture = Capture::default();
+        capture.push("漢".repeat(3000).as_bytes());
+        assert_eq!(capture.finish(), "漢".repeat(Capture::LIMIT / 3));
+        let mut capture = Capture::default();
+        capture.push(&vec![b'x'; 50000]);
+        capture.push(b"\nordinary");
+        assert_eq!(capture.finish(), "[long line omitted]\nordinary");
+    }
+
+    #[test]
     fn review_preserves_unicode_and_handles_case_expansion() {
         let input = "İİİİİİİİİİİİİİİİİİİİ Bearer a, Bébé BeArEr   0123456789abcdef🧭";
         assert!(analyze(input).sensitive);
@@ -466,7 +592,9 @@ mod tests {
 
     #[test]
     fn scrubs_ansi_and_tokens_from_output() {
-        let scrubbed = scrub_output("\x1b[32mOK\x1b[0m token=ghp_1234567890abcdef Bearer eyJhbGciOiJIUzI1NiJ9.12345");
+        let mut capture = Capture::default();
+        capture.push(b"\x1b[32mOK\x1b[0m token=ghp_1234567890abcdef Bearer eyJhbGciOiJIUzI1NiJ9.12345");
+        let scrubbed = capture.finish();
         assert!(scrubbed.contains("OK token=ghp_<redacted>"));
         assert!(scrubbed.contains("Bearer <redacted>"));
         assert!(!scrubbed.contains("\x1b["));

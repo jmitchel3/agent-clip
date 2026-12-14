@@ -511,9 +511,23 @@ func analyzeCommand(_ cmd: String) -> SafetyReport {
     }
 
     // Secret detection
-    let prefixes = ["ghp_", "gho_", "ghu_", "ghs_", "github_pat_", "sk-ant-", "sk-proj-", "sk_live_", "xoxb-", "xoxp_", "AKIA"]
+    let prefixes = ["ghp_", "gho_", "ghu_", "ghs_", "github_pat_", "sk-ant-", "sk-proj-", "sk_live_",
+                    "xoxb-", "xoxp-", "xoxp_", "AKIA", "ASIA", "glpat-", "npm_", "pypi-", "AIza"]
     var sensitive = prefixes.contains { cmd.contains($0) }
         || (cmd.contains("-----BEGIN ") && cmd.contains("PRIVATE KEY-----"))
+    if !sensitive && (lower.contains("://") || lower.contains("authorization:") || lower.contains("sk-")) {
+        sensitive = lower.split(whereSeparator: \.isWhitespace).contains { word in
+            if let scheme = word.range(of: "://") {
+                let host = word[scheme.upperBound...].prefix { !"/?#".contains($0) }
+                if host.contains("@") && host.contains(":") { return true }
+            }
+            if let start = word.range(of: "sk-"),
+               word[..<start.lowerBound].last.map({ !$0.isLetter && !$0.isNumber }) ?? true {
+                return word[start.upperBound...].prefix { $0.isLetter || $0.isNumber || "_-".contains($0) }.count >= 16
+            }
+            return false
+        } || lower.contains("authorization: basic ")
+    }
     if !sensitive && lower.contains("bearer ") {
         // Never use indices from a lowercased string to slice the original.
         var remainder = lower[...]
@@ -1345,7 +1359,19 @@ func readyPendingIDs(in rows: [ClipRow]) -> Set<Int> {
     return Set(rows.filter { $0.pending && index.blocker(for: $0) == nil }.map(\.id))
 }
 
-func writeClipboardText(_ text: String, to pasteboard: NSPasteboard) -> Bool {
+// Advisory only. Clipboard managers decide whether to honor these types.
+let concealedType = NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType")
+let transientType = NSPasteboard.PasteboardType("org.nspasteboard.TransientType")
+
+func writeClipboardText(_ text: String, to pasteboard: NSPasteboard, concealed: Bool = false) -> Bool {
+    if concealed {
+        let item = NSPasteboardItem()
+        guard item.setString(text, forType: .string),
+              item.setData(Data(), forType: concealedType),
+              item.setData(Data(), forType: transientType) else { return false }
+        pasteboard.clearContents()
+        return pasteboard.writeObjects([item])
+    }
     pasteboard.clearContents()
     return pasteboard.setString(text, forType: .string)
 }
@@ -1371,12 +1397,12 @@ struct ClipSnapshot {
 /// Main-thread snapshot and ordered writer. A snapshot started before a newer edit
 /// can never overwrite that edit's optimistic state.
 final class AppStore {
-    private let writeClipboard: (String) -> Bool
+    private let writeClipboard: (String, Bool) -> Bool
     convenience init(pasteboard: NSPasteboard = .general) {
-        self.init { writeClipboardText($0, to: pasteboard) }
+        self.init { writeClipboardText($0, to: pasteboard, concealed: $1) }
     }
 
-    init(writeClipboard: @escaping (String) -> Bool) {
+    init(writeClipboard: @escaping (String, Bool) -> Bool) {
         self.writeClipboard = writeClipboard
     }
 
@@ -1544,7 +1570,8 @@ final class AppStore {
         }
         let payload = withCD && row.canonicalCWD != activeDir
             ? wrapWithCD(row.cmd, clipCwd: row.cwd, activeDir: nil) : row.cmd
-        guard writeClipboard(payload) else {
+        let concealed = row.sensitive || row.record["ephemeral"] as? Bool == true
+        guard writeClipboard(payload, concealed) else {
             reportStoreError(StoreError(message: "Could not write the command to the clipboard."))
             return nil
         }

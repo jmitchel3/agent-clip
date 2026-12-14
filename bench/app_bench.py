@@ -244,7 +244,7 @@ func runBenchLifecycle() {
     app.setActivationPolicy(.accessory)
     // Use the real store and picker, with no global hotkeys, foreground
     // activation, terminal queries or general pasteboard in a benchmark process.
-    let store = AppStore { _ in fatalError("unexpected clipboard write") }
+    let store = AppStore { _, _ in fatalError("unexpected clipboard write") }
     let delegate = AppDelegate(store: store)
     store.refresh()
     let deadline = Date().addingTimeInterval(30)

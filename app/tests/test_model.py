@@ -327,7 +327,7 @@ func pump(_ condition: String, until ready: () -> Bool) {
     while !ready() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.002)) }
     check(ready(), "Timed out waiting for \(condition)")
 }
-let uiStore = AppStore { _ in fatalError("Unexpected copy") }
+let uiStore = AppStore { _, _ in fatalError("Unexpected copy") }
 uiStore.refresh()
 pump("initial store snapshot") { uiStore.rows.first?.id == 1 }
 let busy = open(lockURL.path, O_WRONLY)
@@ -365,10 +365,14 @@ try file.close()
 pump("append notification after rename") { notifications > afterRename }
 print("Watcher delivered atomic replacement and append in \(Double(DispatchTime.now().uptimeNanoseconds - eventStart) / 1e6) ms total")
 // A copy offered before a concurrent CLI replacement must never mark that replacement copied.
-let offered = "{\"id\":8,\"cmd\":\"echo offered\",\"cwd\":\"/tmp\",\"revision\":1}\n"
+let offered = "{\"id\":8,\"cmd\":\"echo offered\",\"cwd\":\"/tmp\",\"revision\":1,\"ephemeral\":true}\n"
 try offered.write(to: storeURL, atomically: true, encoding: .utf8)
 var payload: String?
-let raceStore = AppStore { payload = $0; return true }
+let raceStore = AppStore { text, concealed in
+    check(concealed, "Ephemeral copy lacked pasteboard hints")
+    payload = text
+    return true
+}
 raceStore.refresh()
 pump("offered command") { raceStore.row(for: 8) != nil }
 let replacement = offered.replacingOccurrences(of: "offered", with: "replacement")
@@ -425,7 +429,7 @@ let sidebarRecords = """
 {"id":5,"project":"empty","cmd":"archive me"}
 """
 try sidebarRecords.write(to: storeURL, atomically: true, encoding: .utf8)
-let sidebarStore = AppStore { _ in fatalError("Unexpected copy") }
+let sidebarStore = AppStore { _, _ in fatalError("Unexpected copy") }
 sidebarStore.refresh()
 pump("sidebar fixture") { sidebarStore.rows.count == 4 }
 check(sidebarStore.perform(.archive, ids: [5]), "Sidebar archive rejected")

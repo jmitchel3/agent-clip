@@ -17,7 +17,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{exit, Command};
+use std::process::{exit, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -26,8 +26,6 @@ static WINCH_FLAG: AtomicBool = AtomicBool::new(false);
 extern "C" fn handle_winch(_: libc::c_int) {
     WINCH_FLAG.store(true, Ordering::Relaxed);
 }
-
-const MAX_CAPTURE_BYTES: usize = 8192;
 
 // Run under the writer lock, after returning from the terminal/editor. Also compare
 // fields that older clients can change without advancing the revision.
@@ -290,8 +288,7 @@ pub fn cmd_run(args: &[String]) {
         let duration_ms = started.elapsed().as_millis() as u64;
 
         let output_tail = if capture {
-            let scrubbed = safety::scrub_output(&captured);
-            let trimmed = scrubbed.trim();
+            let trimmed = captured.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_string())
         } else {
             None
@@ -449,6 +446,24 @@ fn forward(to: &mut File, mut bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+// Drain both pipes concurrently to avoid blocking a child that fills stderr
+// while stdout is idle. Capture is independent of what the user sees.
+fn capture_pipe(mut source: impl Read, mut output: impl Write) -> io::Result<String> {
+    let mut capture = safety::Capture::default();
+    let mut buf = [0; 8192];
+    loop {
+        match source.read(&mut buf) {
+            Ok(0) => return Ok(capture.finish()),
+            Ok(n) => {
+                let _ = output.write_all(&buf[..n]);
+                capture.push(&buf[..n]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 /// Runs `cmd` inside a real PTY attached to the current controlling terminal so interactive
 /// programs (`sudo`, 2FA, logins, colors) behave identically to typing the command directly.
 fn run_in_pty(cmd: &str, cwd: Option<&Path>, capture: bool) -> (i32, String) {
@@ -471,16 +486,36 @@ fn run_in_pty(cmd: &str, cwd: Option<&Path>, capture: bool) -> (i32, String) {
             c.current_dir(dir);
         }
         if capture {
-            let out = c.output().unwrap_or_else(|e| die(&format!("cannot run command: {e}")));
-            let _ = io::stdout().write_all(&out.stdout);
-            let _ = io::stderr().write_all(&out.stderr);
-            let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
-            combined.push_str(&String::from_utf8_lossy(&out.stderr));
-            if combined.len() > MAX_CAPTURE_BYTES {
-                let cut = combined.len() - MAX_CAPTURE_BYTES;
-                combined.drain(..combined.ceil_char_boundary(cut));
-            }
-            return (status_code(out.status), combined);
+            let mut child = c
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap_or_else(|e| die(&format!("cannot run command: {e}")));
+            let stderr = child.stderr.take().unwrap();
+            let err = std::thread::spawn(move || capture_pipe(stderr, io::stderr()));
+            let out = capture_pipe(child.stdout.take().unwrap(), io::stdout());
+            let err = err
+                .join()
+                .unwrap_or_else(|_| Err(io::Error::other("stderr reader stopped")));
+            let status = child
+                .wait()
+                .unwrap_or_else(|e| die(&format!("cannot collect command status: {e}")));
+            let captured = match (out, err) {
+                (Ok(mut stdout), Ok(stderr)) => {
+                    if !stdout.is_empty() && !stdout.ends_with('\n') && !stderr.is_empty() {
+                        stdout.push('\n');
+                    }
+                    stdout.push_str(&stderr);
+                    safety::Capture::trim_tail(&mut stdout);
+                    stdout
+                }
+                (Err(e), _) | (_, Err(e)) => {
+                    eprintln!("agent-clip: cannot capture command output: {e}");
+                    String::new()
+                }
+            };
+            return (status_code(status), captured);
         }
         let status = c.status().unwrap_or_else(|e| die(&format!("cannot run command: {e}")));
         return (status_code(status), String::new());
@@ -539,7 +574,7 @@ fn run_in_pty(cmd: &str, cwd: Option<&Path>, capture: bool) -> (i32, String) {
     let mut peer = unsafe { File::from_raw_fd(master) };
     let prev_winch = unsafe { libc::signal(libc::SIGWINCH, handle_winch as libc::sighandler_t) };
 
-    let mut captured: Vec<u8> = Vec::new();
+    let mut captured = safety::Capture::default();
     let mut buf = [0u8; 4096];
     while terminal::stop_signal().is_none() {
         if WINCH_FLAG.swap(false, Ordering::Relaxed) {
@@ -566,11 +601,7 @@ fn run_in_pty(cmd: &str, cwd: Option<&Path>, capture: bool) -> (i32, String) {
                 break;
             }
             if capture {
-                captured.extend_from_slice(slice);
-                if captured.len() > MAX_CAPTURE_BYTES * 2 {
-                    let drop_n = captured.len() - MAX_CAPTURE_BYTES;
-                    captured.drain(..drop_n);
-                }
+                captured.push(slice);
             }
         }
         if input_ready {
@@ -604,9 +635,5 @@ fn run_in_pty(cmd: &str, cwd: Option<&Path>, capture: bool) -> (i32, String) {
     }
     let code = status_code(std::process::ExitStatus::from_raw(status));
 
-    if captured.len() > MAX_CAPTURE_BYTES {
-        let drop_n = captured.len() - MAX_CAPTURE_BYTES;
-        captured.drain(..drop_n);
-    }
-    (code, String::from_utf8_lossy(&captured).into_owned())
+    (code, captured.finish())
 }

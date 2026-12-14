@@ -62,6 +62,8 @@ The preview includes selectable command text, directory and worktree details, qu
 
 ### Running a command
 
+The app, terminal picker and `agent-clip run` display hidden control and direction characters as escapes during review. Copying or loading the command preserves its original text.
+
 `agent-clip run` shows the command and working directory for confirmation. Enter runs it, `e` opens your editor and returns to review, `s` archives it, and `q` cancels. A missing target stops execution. Use `--no-cd` only when you intend to run in the current directory. `--yes` skips the confirmation prompt. In a group it covers only the outstanding revisions present when the run started.
 
 The runner checks the reviewed revision, directory and group before starting and again before recording the result. If a command changes mid-run, the old process can finish but its result cannot complete the replacement. The app copies the text you clicked immediately and checks the displayed revision before recording the handoff. If the store changed, it reports the conflict and refreshes the view.
@@ -150,7 +152,8 @@ For automation, keep the permanent ID and revision together. If `pull --json` re
 - `add --ephemeral` redacts command text, notes and output on success or failure. Older command revisions are redacted when replaced. An ephemeral failure needs new text before retrying.
 - An expired or redacted unfinished step keeps its group paused. `replace` supplies fresh text. It clears an elapsed deadline and retains a future deadline and the ephemeral setting. `archive` deliberately skips the step.
 - Repeating a queued request with a shorter TTL or with `--ephemeral` tightens retention on the existing clip. A duplicate never extends a deadline.
-- **Treat the local store as persistent history.** Expiry controls visibility and handoff. It does not erase stored bytes on a timer or recall text from a pasteboard, shell history, or backups. Output capture is opt-in, bounded to a tail of about 8 KiB, and scrubbed on a best-effort basis. Keep sensitive material out of commands and notes.
+- **Treat the local store as persistent history.** Expiry controls visibility and handoff. It does not erase stored bytes on a timer or recall text from a pasteboard, shell history, or backups. The menu bar app marks copies of sensitive and ephemeral commands as concealed and transient. Clipboard managers can ignore these hints.
+- **Output capture is opt-in.** `run --capture` keeps up to 8 KiB of output after best-effort redaction. It omits lines longer than 32 KiB from the saved copy. Your terminal still receives the original output. Keep sensitive material out of commands and notes.
 
 ### Optional zsh result tracking
 

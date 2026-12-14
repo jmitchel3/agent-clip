@@ -20,9 +20,9 @@ let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .
                                                       reason: "Measure event and handler latency")
 let id = 2000
 var didWrite: ((Double, Double) -> Void)?
-let store = AppStore { command in
+let store = AppStore { command, concealed in
     let writing = ProcessInfo.processInfo.systemUptime
-    let ok = writeClipboardText(command, to: board)
+    let ok = writeClipboardText(command, to: board, concealed: concealed)
     let written = ProcessInfo.processInfo.systemUptime
     if ok { didWrite?(writing, written) }
     return ok
@@ -114,6 +114,12 @@ func finish() {
     store.queue.sync {}
     print("Copy, menu open, done, failed, requeue, archive and undo passed with background-only I/O preconditions")
     delegate.toast.hide()
+    precondition(writeClipboardText("test value", to: board, concealed: true))
+    precondition(board.string(forType: .string) == "test value")
+    precondition(board.types?.contains(concealedType) == true && board.types?.contains(transientType) == true)
+    precondition(writeClipboardText("ordinary", to: board))
+    precondition(board.types?.contains(concealedType) == false && board.types?.contains(transientType) == false)
+    print("Private pasteboard markers applied only to the requested copy")
     board.releaseGlobally()
     ProcessInfo.processInfo.endActivity(activity)
     for (label, samples) in [("mouse-up to pasteboard", latencies), ("input delivery", deliveryDelays),
