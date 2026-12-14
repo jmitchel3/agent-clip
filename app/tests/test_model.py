@@ -380,6 +380,9 @@ pump { raceStore.row(for: 8)?.revision == 2 }
 check(raceStore.row(for: 8)?.status == "queued", "A stale Done completed a replacement")
 check(!raceStore.perform(.status("failed"), ids: [8], reviewed: displayedRow), "Stale toast outcome accepted")
 check(raceStore.copy(8, reviewed: displayedRow) == nil, "Stale menu copied a replacement")
+raceStore.queue.async {
+    check(ClipEdit.copy(displayedRow).persist([8]).isEmpty, "Copy edit lost its reviewed row")
+}
 raceStore.queue.sync {}
 check(try String(contentsOf: storeURL, encoding: .utf8) == newer, "Stale status changed replacement on disk")
 

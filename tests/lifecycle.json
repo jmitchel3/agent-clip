@@ -60,6 +60,13 @@
     "action": "done", "denied": true, "target": 61, "status": "queued", "revision": 0, "ready": []
   },
   {
+    "name": "a retry must not reuse the last representable revision",
+    "records": [
+      {"id": 65, "cmd": "echo prior", "status": "failed", "revision": 9223372036854775807, "exit_code": 2}
+    ],
+    "action": "retry", "denied": true, "target": 65, "status": "failed", "revision": 9223372036854775807, "ready": []
+  },
+  {
     "name": "active monthly number wins over a newer archived match",
     "records": [
       {"id": 70, "cmd": "echo active", "display_id": 1, "period": "2025-10"},

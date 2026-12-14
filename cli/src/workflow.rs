@@ -39,9 +39,14 @@ pub fn event_transition(o: &mut Map<String, Value>, action: &str, from: &str, to
     append_event(o, json!({"ts": ts, "action": action, "from": from, "to": to}));
 }
 
-pub fn bump_revision(o: &mut Map<String, Value>) {
-    let revision = o.get("revision").and_then(Value::as_u64).unwrap_or(0);
-    o.insert("revision".into(), json!(revision.saturating_add(1)));
+// Swift reads revisions as Int. Never issue a token it cannot represent, or
+// let an old review match a new command by saturating the counter.
+fn next_revision(s: &Store, i: usize) -> Result<u64, &'static str> {
+    let current = s.clip(i).revision();
+    if current >= i64::MAX as u64 {
+        return Err("clip has reached its revision limit");
+    }
+    Ok(current + 1)
 }
 
 fn required_id(a: &Args) -> &str {
@@ -156,7 +161,8 @@ pub fn set_outcome_with_details(s: &mut Store, i: usize, code: i64, details: Out
     true
 }
 
-pub fn replace_clip(s: &mut Store, i: usize, cmd: &str, note: Option<&str>) {
+pub fn replace_clip(s: &mut Store, i: usize, cmd: &str, note: Option<&str>) -> Result<(), &'static str> {
+    let next = next_revision(s, i)?;
     let report = safety::analyze(cmd);
     let expired = s.clip(i).is_expired();
     let redact_old = expired || s.clip(i).redacted();
@@ -182,7 +188,7 @@ pub fn replace_clip(s: &mut Store, i: usize, cmd: &str, note: Option<&str>) {
         if o.get("ephemeral").and_then(Value::as_bool) == Some(true) {
             redact_history(o);
         }
-        bump_revision(o);
+        o.insert("revision".into(), json!(next));
         o.insert("cmd".into(), json!(cmd));
         if let Some(note) = note {
             o.insert("note".into(), json!(note));
@@ -202,6 +208,7 @@ pub fn replace_clip(s: &mut Store, i: usize, cmd: &str, note: Option<&str>) {
         o.insert("updated_at".into(), json!(at));
         o.remove("redacted");
     });
+    Ok(())
 }
 
 pub fn archive_clip(s: &mut Store, i: usize) -> bool {
@@ -227,10 +234,12 @@ pub fn archive_clip(s: &mut Store, i: usize) -> bool {
     true
 }
 
-pub fn requeue_clip(s: &mut Store, i: usize) -> bool {
-    if s.clip(i).pending() || s.clip(i).available_command().is_err() {
-        return false;
+pub fn requeue_clip(s: &mut Store, i: usize) -> Result<bool, &'static str> {
+    s.clip(i).available_command()?;
+    if s.clip(i).pending() {
+        return Ok(false);
     }
+    let next = next_revision(s, i)?;
     s.modify(i, |o| {
         let at = now();
         let mut entry = json!({
@@ -244,12 +253,12 @@ pub fn requeue_clip(s: &mut Store, i: usize) -> bool {
         });
         clear_attempt(o, Some(&mut entry));
         append_event(o, entry);
-        bump_revision(o);
+        o.insert("revision".into(), json!(next));
         o.insert("archived".into(), json!(false));
         o.insert("status".into(), json!("queued"));
         o.insert("updated_at".into(), json!(at));
     });
-    true
+    Ok(true)
 }
 
 pub fn restore_clip(s: &mut Store, i: usize) -> bool {
@@ -477,15 +486,11 @@ fn maintenance(args: &[String], requeue: bool) {
     let mut targets: Vec<usize> = a.pos.iter().map(|id| s.find(id)).collect();
     targets.sort_unstable();
     targets.dedup();
-    if requeue {
-        for &i in &targets {
-            s.clip(i).available_command().unwrap_or_else(|e| die(e));
-        }
-    }
+    // Only persist after every target has been validated and updated in memory.
     let mut count = 0;
     for i in targets {
         let changed = if requeue {
-            requeue_clip(&mut s, i)
+            requeue_clip(&mut s, i).unwrap_or_else(|e| die(e))
         } else {
             restore_clip(&mut s, i)
         };
@@ -530,7 +535,7 @@ pub fn cmd_replace(args: &[String]) {
     let _lock = lock(&p);
     let mut s = Store::load_for_ids(&p, &[id]);
     let i = s.find(id);
-    replace_clip(&mut s, i, cmd, a.val("note"));
+    replace_clip(&mut s, i, cmd, a.val("note")).unwrap_or_else(|e| die(e));
     s.save(&p);
     let cur_period = current_period();
     emit(&format!("replaced {}\n", s.clip(i).label(&cur_period)));

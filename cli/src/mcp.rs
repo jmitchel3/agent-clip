@@ -361,7 +361,7 @@ fn tool_replace_command(args: &Value) -> Result<Value, String> {
     if expected_revision(args, s.clip(i).revision())? != s.clip(i).revision() {
         return Err("clip changed since review; replacement cancelled".into());
     }
-    workflow::replace_clip(&mut s, i, cmd, note);
+    workflow::replace_clip(&mut s, i, cmd, note)?;
     s.try_save(&p)?;
     herdr::trigger_sync_async();
     let c = s.clip(i);

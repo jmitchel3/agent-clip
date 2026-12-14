@@ -1680,8 +1680,11 @@ pub fn add_clip_record(opts: AddOptions) -> Result<AddedClip, String> {
             safety: report,
         });
     }
-    let id = store.max_id() + 1;
-    let display_id = store.max_display_id_for_period(&period) + 1;
+    let id = store.max_id().checked_add(1).ok_or("clip ID limit reached")?;
+    let display_id = store
+        .max_display_id_for_period(&period)
+        .checked_add(1)
+        .ok_or("monthly ID limit reached")?;
     let agent = opts
         .agent
         .filter(|s| !s.is_empty())
@@ -2302,12 +2305,20 @@ fn cmd_doctor(args: &[String]) {
         let active = s.clips().filter(|(_, c)| !c.archived()).count();
         let unparseable = s.entries.iter().filter(|e| e.clip.is_none()).count();
         let cur_period = current_period();
-        let next_display = s.max_display_id_for_period(&cur_period) + 1;
-        let next_short = format_short_id(next_display, Some(&cur_period))
-            .map(|sh| format!(" / {sh}"))
-            .unwrap_or_default();
+        let next = match s.max_display_id_for_period(&cur_period).checked_add(1) {
+            Some(n) => {
+                let short = format_short_id(n, Some(&cur_period))
+                    .map(|sh| format!(" / {sh}"))
+                    .unwrap_or_default();
+                format!("next #{n}{short}")
+            }
+            None => {
+                warnings += 1;
+                "monthly ID limit reached".to_string()
+            }
+        };
         out += &format!(
-            "  ok: {total} entries ({active} active, {} archived, {unparseable} unparseable), {kb:.1} KB, mode {mode:04o} (period {cur_period}, next #{next_display}{next_short})\n",
+            "  ok: {total} entries ({active} active, {} archived, {unparseable} unparseable), {kb:.1} KB, mode {mode:04o} (period {cur_period}, {next})\n",
             total.saturating_sub(active + unparseable)
         );
         if mode & 0o077 != 0 {

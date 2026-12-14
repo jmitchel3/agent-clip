@@ -894,15 +894,12 @@ fn update_clip(key: ReviewKey, action: &str) -> Result<(), String> {
             "done" | "failed" => {
                 super::ready_command(&s, i)?;
             }
-            "requeue" => {
-                s.clip(i).available_command()?;
-            }
             _ => {}
         }
         let changed = match action {
             "archive" => super::workflow::archive_clip(&mut s, i),
             "restore" => super::workflow::restore_clip(&mut s, i),
-            "requeue" => super::workflow::requeue_clip(&mut s, i),
+            "requeue" => super::workflow::requeue_clip(&mut s, i)?,
             "done" => super::workflow::set_outcome(&mut s, i, 0),
             "failed" => super::workflow::set_outcome(&mut s, i, 1),
             _ => false,
@@ -1385,7 +1382,7 @@ mod tests {
         let mut picker = Picker::default();
         picker.load(&s);
         let key = picker.rows[0].key;
-        super::super::workflow::replace_clip(&mut s, 0, "replacement", None);
+        super::super::workflow::replace_clip(&mut s, 0, "replacement", None).unwrap();
         let result = deliver_in_store(&mut s, key, "inserted", |_| panic!("stale selection was delivered"));
         assert!(result.unwrap_err().contains("changed"));
         assert_eq!(s.clip(0).copies(), 0);

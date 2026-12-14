@@ -917,6 +917,36 @@ fn mcp_filters_before_limiting_and_serves_requests_while_waiting() {
 }
 
 #[test]
+fn identity_exhaustion_fails_without_changing_the_queue() {
+    let s = Sandbox::new("identity-limit");
+    for rev in [i64::MAX as u64, u64::MAX] {
+        let before = json!({"id": 1, "cmd": "echo original", "revision": rev, "status": "failed"});
+        s.write_store(&format!("{before}\n"));
+        for args in [["replace", "@1"], ["retry", "@1"]] {
+            let output = s.run(&args, "echo new");
+            assert!(!output.status.success(), "{args:?}");
+            assert!(String::from_utf8_lossy(&output.stderr).contains("revision limit"));
+        }
+        let replies = mcp_replies(
+            &s,
+            &[
+                mcp_call(1, "replace_command", json!({"id": 1, "cmd": "echo newer"})),
+                mcp_call(2, "get_command_status", json!({"id": 1})),
+            ],
+        );
+        assert_eq!(replies[0]["result"]["isError"], true);
+        assert_eq!(mcp_text(&replies[1])["cmd"], "echo original");
+        assert_eq!(s.clips(), [before]);
+    }
+    let before = json!({"id": i64::MAX, "cmd": "echo last"});
+    s.write_store(&format!("{before}\n"));
+    let output = s.run(&["add"], "echo no id");
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("ID limit"));
+    assert_eq!(s.clips(), [before]);
+}
+
+#[test]
 fn versions_match_cli_mcp_and_herdr() {
     let s = Sandbox::new("versions");
     let version = env!("CARGO_PKG_VERSION");

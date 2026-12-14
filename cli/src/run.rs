@@ -78,7 +78,7 @@ pub fn cmd_edit(args: &[String]) {
     let _lock = lock(&p);
     let mut s = Store::load_for_canonical_id(&p, expected.id());
     let i = reviewed(&s, &expected);
-    workflow::replace_clip(&mut s, i, trimmed, a.val("note"));
+    workflow::replace_clip(&mut s, i, trimmed, a.val("note")).unwrap_or_else(|e| die(e));
     s.save(&p);
     emit(&format!("replaced {display_label}\n"));
 }
@@ -231,7 +231,7 @@ pub fn cmd_run(args: &[String]) {
                         let mut s = Store::load_active_and_canonical_id(&p, id);
                         let i = reviewed(&s, &expected);
                         require_ready(&s, i);
-                        workflow::replace_clip(&mut s, i, trimmed, None);
+                        workflow::replace_clip(&mut s, i, trimmed, None).unwrap_or_else(|e| die(e));
                         s.save(&p);
                         expected = s.clip(i).clone();
                         edited = true;

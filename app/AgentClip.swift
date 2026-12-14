@@ -1071,13 +1071,14 @@ enum ClipEdit {
             c["archived"] = archive
         case .status("queued"):
             guard prior != "queued" || c["archived"] as? Bool == true else { return false }
-            let revision = max(0, (c["revision"] as? NSNumber)?.intValue ?? 0).addingReportingOverflow(1)
-            guard !revision.overflow else { throw StoreError(message: "Clip \(clipDisplayLabel(c)) has reached its revision limit.") }
+            guard let revision = (c["revision"] ?? 0) as? Int, revision >= 0, revision < Int.max else {
+                throw StoreError(message: "Clip \(clipDisplayLabel(c)) has reached its revision limit.")
+            }
             action = "requeue"
             details = ["archived": c["archived"] ?? false, "exit_code": c["exit_code"] ?? NSNull(),
                        "completed_at": c["completed_at"] ?? NSNull()]
             c["status"] = "queued"
-            c["revision"] = revision.partialValue
+            c["revision"] = revision + 1
             c["archived"] = false
             for key in attemptFields {
                 if let value = c.removeValue(forKey: key) { details[key] = value }
@@ -1098,7 +1099,17 @@ enum ClipEdit {
     }
 
     @discardableResult
-    func persist(_ ids: Set<Int>, expected: [Int: ClipRow] = [:]) -> [Clip] {
+    func persist(_ ids: Set<Int>, expected selection: [Int: ClipRow] = [:]) -> [Clip] {
+        let expected: [Int: ClipRow]
+        if case .copy(let row) = self {
+            guard ids == [row.id] else {
+                reportStoreError(StoreError(message: "The copied command does not match the selection."))
+                return []
+            }
+            expected = [row.id: row]
+        } else {
+            expected = selection
+        }
         let validate: (([StoreLine]) throws -> Void)?
         if requiresReady && (expected.isEmpty || expected.values.contains { $0.group != nil }) {
             validate = { lines in
