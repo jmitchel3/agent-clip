@@ -402,6 +402,19 @@ pump("TTL expiry without a file write") { raceStore.row(for: 9)?.expired == true
 check(raceStore.snapshot.ready.isEmpty && raceStore.copy(9) == nil, "Expired clip remained ready without a file change")
 print("Stale menu and status actions rejected. Expiry refreshed without a file write.")
 
+// Check the transport and the project fixture independently of publication.
+let peerChecked = DispatchSemaphore(value: 0)
+DispatchQueue.global().async {
+    guard let panes = herdrRequest("pane.list")?["panes"] as? [Clip] else {
+        fatalError("No pane.list reply from the fake Herdr peer")
+    }
+    let projects = panes.compactMap { ($0["cwd"] ?? $0["foreground_cwd"]) as? String }
+        .map { projectName(forDirectory: $0) }
+    check(projects == ["alpha", "alpha", "beta", "empty"], "Unexpected peer projects: \(projects)")
+    peerChecked.signal()
+}
+check(peerChecked.wait(timeout: .now() + 4) == .success, "Timed out checking Herdr pane projects")
+
 // Exercise the production write -> snapshot -> Unix socket path. The fake peer
 // acknowledges a unique final token only when both workspaces were reported.
 let sidebarRecords = """
@@ -415,9 +428,11 @@ try sidebarRecords.write(to: storeURL, atomically: true, encoding: .utf8)
 let sidebarStore = AppStore { _ in fatalError("Unexpected copy") }
 sidebarStore.refresh()
 pump("sidebar fixture") { sidebarStore.rows.count == 4 }
-sidebarStore.perform(.archive, ids: [5])
-let ack = storeDir.deletingLastPathComponent().appendingPathComponent("sidebar-ok")
-pump("two workspace reports from the fake Herdr peer") { FileManager.default.fileExists(atPath: ack.path) }
+check(sidebarStore.perform(.archive, ids: [5]), "Sidebar archive rejected")
+sidebarStore.queue.sync {}
+check(sidebarStore.snapshot.ready == [1, 3], "Incorrect ready set before sidebar publication")
+let ack = ProcessInfo.processInfo.environment["AGENT_CLIP_TEST_ACK"]!
+pump("two workspace reports from the fake Herdr peer") { FileManager.default.fileExists(atPath: ack) }
 print("Unix socket peer verified pane.list, grouped readiness, per-space project deduplication, null token and metadata sequence")
 print("Swift model and store regression checks passed")
 '''
@@ -428,11 +443,12 @@ class HerdrPeer(socketserver.StreamRequestHandler):
         request = json.loads(self.rfile.readline())
         assert request["id"] == "agent-clip"
         if request["method"] == "pane.list":
+            self.server.pane_requests += 1
             panes = [
-                {"workspace_id": "active", "cwd": "/tmp/alpha"},
-                {"workspace_id": "active", "cwd": "/tmp/alpha"},
-                {"workspace_id": "active", "foreground_cwd": "/tmp/beta"},
-                {"workspace_id": "empty", "cwd": "/tmp/empty"},
+                {"workspace_id": "active", "cwd": str(self.server.projects / "alpha")},
+                {"workspace_id": "active", "cwd": str(self.server.projects / "alpha")},
+                {"workspace_id": "active", "foreground_cwd": str(self.server.projects / "beta")},
+                {"workspace_id": "empty", "cwd": str(self.server.projects / "empty")},
             ]
             result = {"panes": panes}
         else:
@@ -469,8 +485,16 @@ def main():
             sock = str(Path(socket_dir) / "peer.sock")
             env["HERDR_SOCKET_PATH"] = sock
             with socketserver.UnixStreamServer(sock, HerdrPeer) as peer:
+                # Do not depend on the path, contents or Git parents of /tmp.
+                peer.projects = root / "workspaces"
+                for name in ("alpha", "beta", "empty"):
+                    git = peer.projects / name / ".git"
+                    git.mkdir(parents=True)
+                    (git / "HEAD").write_text("ref: refs/heads/main\n")
+                peer.pane_requests = 0
                 peer.reports = {}
                 peer.ack = root / "sidebar-ok"
+                env["AGENT_CLIP_TEST_ACK"] = str(peer.ack)
                 thread = threading.Thread(target=peer.serve_forever, daemon=True)
                 thread.start()
                 try:
@@ -478,6 +502,7 @@ def main():
                 finally:
                     peer.shutdown()
                     thread.join()
+                    print(f"Fake Herdr peer received {peer.pane_requests} pane requests and reports {peer.reports}")
 
 
 if __name__ == "__main__":
