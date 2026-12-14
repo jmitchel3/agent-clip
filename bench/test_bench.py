@@ -9,6 +9,7 @@ from pathlib import Path
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 BENCH_DIR = Path(__file__).resolve().parent
 if str(BENCH_DIR) not in sys.path:
@@ -53,6 +54,12 @@ class TestStoreFixtureAndStats(unittest.TestCase):
             lines = p1.read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(lines), 200)
             parsed = [json.loads(line) for line in lines]
+            self.assertTrue(all("period" in row and row["display_id"] == row["id"] for row in parsed))
+            store_fixture.generate_store(p2, total_clips=200, fixture_format="legacy")
+            legacy = [json.loads(line) for line in p2.read_text().splitlines()]
+            for row in parsed:
+                del row["period"], row["display_id"]
+            self.assertEqual(parsed, legacy)
             archived_count = sum(1 for row in parsed if row.get("archived") is True)
             self.assertEqual(archived_count, 190)
             # First active clip includes a nested history entry with archived:true to test top-level scanners.
@@ -95,7 +102,9 @@ class TestStoreFixtureAndStats(unittest.TestCase):
             self.assertNotIn("HERDR_SOCKET_PATH", env)
             self.assertNotIn("HC_TERMINAL_ID", env)
 
-    def test_cli_smoke_without_copy_if_release_bin_exists(self) -> None:
+    @patch.object(cli_bench, "preserve_clipboard", side_effect=AssertionError("unexpected clipboard access"))
+    def test_cli_smoke_without_copy_if_release_bin_exists(self, _clipboard) -> None:
+        self.assertNotIn("copy", cli_bench.CLI_OPERATIONS)
         # Look for release binary in either this checkout or an explicit override.
         candidate = os.environ.get("AGENT_CLIP_BENCH_CLI_BIN")
         cli_bin = Path(candidate) if candidate else BENCH_DIR.parent / "cli" / "target" / "release" / "agent-clip"

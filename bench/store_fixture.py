@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import json
 import math
 import os
@@ -180,8 +181,11 @@ def generate_store(
     total_clips: int,
     archived_ratio: float = DEFAULT_ARCHIVED_RATIO,
     seed: int = DEFAULT_SEED,
+    fixture_format: str = "current",
 ) -> FixtureInfo:
     """Generate a deterministic, realistic clips.jsonl file with ~550 B/clip (default 95% archived)."""
+    if fixture_format not in ("current", "legacy"):
+        raise ValueError("fixture_format must be current or legacy")
     if total_clips < 20:
         raise ValueError(f"total_clips must be >= 20, got {total_clips}")
     if not (0.0 <= archived_ratio < 1.0):
@@ -201,6 +205,7 @@ def generate_store(
     template_path.parent.mkdir(parents=True, exist_ok=True)
     active_ids: list[int] = []
     queued_primary_ids: list[int] = []
+    monthly: dict[str, int] = {}
 
     with template_path.open("w", encoding="utf-8") as fh:
         for idx in range(1, total_clips + 1):
@@ -236,6 +241,11 @@ def generate_store(
                 "status": "queued",
                 "revision": 0,
             }
+
+            if fixture_format == "current":
+                period = datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m")
+                monthly[period] = monthly.get(period, 0) + 1
+                clip.update(period=period, display_id=monthly[period])
 
             if is_archived:
                 copy_ts = round(ts + 12.5, 3)

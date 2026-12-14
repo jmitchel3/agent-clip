@@ -62,7 +62,8 @@ struct BenchMemorySnapshot: Codable {
 }
 
 struct BenchRefreshOutput: Codable {
-    let dirty_refresh_ms: [Double]
+    let cold_refresh_ms: [Double]
+    let incremental_refresh_ms: [Double]
     let unchanged_refresh_ms: [Double]
     let picker_model_load_ms: [Double]
     let active_rows: Int
@@ -79,7 +80,6 @@ struct BenchLifecyclePhase: Codable {
 }
 
 struct BenchLifecycleOutput: Codable {
-    let frontmost_app: String
     let active_rows: Int
     let idle: BenchLifecyclePhase
     let picker_open: BenchLifecyclePhase
@@ -161,44 +161,57 @@ func runBenchRefresh() {
     let iterations = Int(benchArg("--iterations", default: "25")) ?? 25
     let expectedActive = Int(benchArg("--expected-active", default: "-1")) ?? -1
 
-    var dirtySamples: [Double] = []
-    dirtySamples.reserveCapacity(iterations)
-    var unchangedSamples: [Double] = []
-    unchangedSamples.reserveCapacity(iterations)
-    var modelSamples: [Double] = []
-    modelSamples.reserveCapacity(iterations)
+    // The input is deterministic and has an active final row. Alternate the
+    // last note so every single-row update invalidates exactly one cache entry.
+    let original = try! Data(contentsOf: storeURL)
+    let rows = original.split(separator: UInt8(ascii: "\n"))
+    let last = rows.last!
+    var record = (try! JSONSerialization.jsonObject(with: last)) as! Clip
+    let originalNote = record["note"] as? String ?? ""
+    let updatedNote = originalNote + " (changed)"
+    record["note"] = updatedNote
+    var updated = Data(original[..<last.startIndex])
+    updated.append(try! JSONSerialization.data(withJSONObject: record))
+    updated.append(UInt8(ascii: "\n"))
 
+    var coldSamples = [Double]()
+    var incrementalSamples = [Double]()
+    var unchangedSamples = [Double]()
+    var modelSamples = [Double]()
     var lastStore = ClipStore()
+
     for i in 0..<(warmup + iterations) {
-        let store = ClipStore()
-        let t0 = benchNowNs()
-        let changed = store.refresh()
-        let t1 = benchNowNs()
-        guard changed else {
-            fputs("AgentClipBench: dirty ClipStore.refresh() returned false\n", stderr)
-            exit(1)
+        autoreleasepool {
+            lastStore = ClipStore()
+            let t0 = benchNowNs()
+            let changed = lastStore.refresh()
+            let elapsed = Double(benchNowNs() - t0) / 1_000_000.0
+            precondition(changed && lastStore.rows.count == expectedActive, "cold refresh missed rows")
+            if i >= warmup { coldSamples.append(elapsed) }
         }
-        if expectedActive >= 0 && store.rows.count != expectedActive {
-            fputs("AgentClipBench: expected \(expectedActive) active rows, got \(store.rows.count)\n", stderr)
-            exit(1)
+    }
+
+    for i in 0..<(warmup + iterations) {
+        autoreleasepool {
+            let edited = i.isMultiple(of: 2)
+            try! (edited ? updated : original).write(to: storeURL, options: .atomic)
+            let unchanged = lastStore.rows.first!
+            let t0 = benchNowNs()
+            let changed = lastStore.refresh()
+            let elapsed = Double(benchNowNs() - t0) / 1_000_000.0
+            precondition(changed && lastStore.rows.count == expectedActive, "incremental refresh missed rows")
+            precondition(lastStore.rows.first === unchanged, "incremental refresh lost its cache")
+            precondition(lastStore.rows.last?.note == (edited ? updatedNote : originalNote), "edit was not loaded")
+            if i >= warmup { incrementalSamples.append(elapsed) }
         }
-        if i >= warmup {
-            dirtySamples.append(Double(t1 - t0) / 1_000_000.0)
-        }
-        lastStore = store
     }
 
     for i in 0..<(warmup + iterations) {
         let t0 = benchNowNs()
         let changed = lastStore.refresh()
-        let t1 = benchNowNs()
-        guard !changed else {
-            fputs("AgentClipBench: unchanged ClipStore.refresh() returned true\n", stderr)
-            exit(1)
-        }
-        if i >= warmup {
-            unchangedSamples.append(Double(t1 - t0) / 1_000_000.0)
-        }
+        let elapsed = Double(benchNowNs() - t0) / 1_000_000.0
+        precondition(!changed, "unchanged refresh reloaded the file")
+        if i >= warmup { unchangedSamples.append(elapsed) }
     }
 
     let waiters = loadActiveWaiters()
@@ -214,7 +227,8 @@ func runBenchRefresh() {
     }
 
     benchPrintJSON(BenchRefreshOutput(
-        dirty_refresh_ms: dirtySamples,
+        cold_refresh_ms: coldSamples,
+        incremental_refresh_ms: incrementalSamples,
         unchanged_refresh_ms: unchangedSamples,
         picker_model_load_ms: modelSamples,
         active_rows: lastStore.rows.count,
@@ -228,8 +242,15 @@ func runBenchLifecycle() {
 
     let app = NSApplication.shared
     app.setActivationPolicy(.accessory)
-    let delegate = AppDelegate()
-    delegate.applicationDidFinishLaunching(Notification(name: NSApplication.didFinishLaunchingNotification))
+    // Use the real store and picker, with no global hotkeys, foreground
+    // activation, terminal queries or general pasteboard in a benchmark process.
+    let store = AppStore { _ in fatalError("unexpected clipboard write") }
+    let delegate = AppDelegate(store: store)
+    store.refresh()
+    let deadline = Date().addingTimeInterval(30)
+    while store.rows.count != expectedActive && Date() < deadline {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.01))
+    }
     RunLoop.main.run(until: Date().addingTimeInterval(settleSeconds))
 
     if expectedActive >= 0 && delegate.store.rows.count != expectedActive {
@@ -237,7 +258,6 @@ func runBenchLifecycle() {
         exit(1)
     }
 
-    let frontApp = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? "none"
     let idleImages = benchLoadedImages()
     let idleOSA = benchFindOSAImages(idleImages)
     let idlePhase = BenchLifecyclePhase(
@@ -250,11 +270,18 @@ func runBenchLifecycle() {
     )
 
     let tOpen0 = benchNowNs()
-    delegate.togglePicker()
+    let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 660, height: 500),
+                        styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    panel.ignoresMouseEvents = true
+    delegate.picker.reload()
+    panel.contentView = delegate.picker.window.contentView
+    panel.orderBack(nil)
+    panel.displayIfNeeded()
     let tOpen1 = benchNowNs()
     RunLoop.main.run(until: Date().addingTimeInterval(settleSeconds))
 
-    let pickerVisible = delegate.picker.isVisible
+    let pickerVisible = panel.isVisible
+    precondition(pickerVisible, "picker was not displayed")
     let pickerImages = benchLoadedImages()
     let pickerOSA = benchFindOSAImages(pickerImages)
     let openMs = ((Double(tOpen1 - tOpen0) / 1_000_000.0) * 1000.0).rounded() / 1000.0
@@ -267,11 +294,10 @@ func runBenchLifecycle() {
         open_latency_ms: openMs
     )
 
-    delegate.picker.hide()
+    panel.orderOut(nil)
     RunLoop.main.run(until: Date().addingTimeInterval(0.05))
 
     benchPrintJSON(BenchLifecycleOutput(
-        frontmost_app: frontApp,
         active_rows: delegate.store.rows.count,
         idle: idlePhase,
         picker_open: pickerPhase
@@ -281,7 +307,12 @@ func runBenchLifecycle() {
 let benchMode = benchArg("--mode", default: "refresh")
 switch benchMode {
 case "refresh":
-    runBenchRefresh()
+    let finished = DispatchSemaphore(value: 0)
+    DispatchQueue.global(qos: .userInitiated).async {
+        runBenchRefresh()
+        finished.signal()
+    }
+    finished.wait()
 case "lifecycle":
     runBenchLifecycle()
 default:
@@ -386,9 +417,13 @@ def run_app_benchmarks(
     warmup: int = 3,
     archived_ratio: float = DEFAULT_ARCHIVED_RATIO,
     require_osa_absent: bool = True,
+    refresh_only: bool = False,
+    fixture_format: str = "current",
     temp_root: Path | None = None,
 ) -> dict:
     """Benchmark Agent Clip.app store refresh latency, memory footprint, and OSA non-loading."""
+    if iterations < 1 or warmup < 0 or not sizes:
+        raise ValueError("provide store sizes, positive iterations and nonnegative warmup")
     before_home = snapshot_home_store()
 
     def _execute(work_root: Path) -> dict:
@@ -402,7 +437,7 @@ def run_app_benchmarks(
         largest_fixture = None
         largest_store_dir = None
 
-        for n in sizes:
+        for n in sorted(sizes):
             size_dir = work_root / f"n_{n}"
             template_file = size_dir / "template" / "clips.jsonl"
             active_store_dir = size_dir / "store"
@@ -410,6 +445,7 @@ def run_app_benchmarks(
                 template_file,
                 total_clips=n,
                 archived_ratio=archived_ratio,
+                fixture_format=fixture_format,
             )
             reset_store_from_fixture(fixture, active_store_dir)
             env = isolated_env(active_store_dir)
@@ -434,7 +470,8 @@ def run_app_benchmarks(
                 "active_clips": raw["active_rows"],
                 "bytes": fixture.bytes_size,
                 "kb": round(fixture.bytes_size / 1024.0, 1),
-                "clip_store_refresh_dirty": summarize_latency(raw["dirty_refresh_ms"]),
+                "clip_store_refresh_cold": summarize_latency(raw["cold_refresh_ms"]),
+                "clip_store_refresh_incremental": summarize_latency(raw["incremental_refresh_ms"]),
                 "clip_store_refresh_unchanged": summarize_latency(raw["unchanged_refresh_ms"]),
                 "picker_model_load": summarize_latency(raw["picker_model_load_ms"]),
                 "memory": raw["memory"],
@@ -443,39 +480,43 @@ def run_app_benchmarks(
             largest_store_dir = active_store_dir
 
         assert largest_fixture is not None and largest_store_dir is not None
-        lifecycle_env = isolated_env(largest_store_dir)
-        lifecycle = _run_probe_json(
-            bin_file,
-            [
-                "--mode",
-                "lifecycle",
-                "--expected-active",
-                str(largest_fixture.active_clips),
-            ],
-            env=lifecycle_env,
-        )
-
-        osa_verified = (
-            link_audit["static_link_osa_absent"]
-            and lifecycle["idle"]["osa_absent"]
-            and lifecycle["picker_open"]["osa_absent"]
-        )
-        if require_osa_absent and not osa_verified:
-            raise RuntimeError(
-                "OSA/AppleScript framework was loaded unexpectedly!\n"
-                f"link_audit={link_audit}\n"
-                f"idle_osa={lifecycle['idle']['osa_images']}\n"
-                f"picker_open_osa={lifecycle['picker_open']['osa_images']}"
+        lifecycle = None
+        osa_verified = None
+        if not refresh_only:
+            lifecycle_env = isolated_env(largest_store_dir)
+            lifecycle = _run_probe_json(
+                bin_file,
+                [
+                    "--mode",
+                    "lifecycle",
+                    "--expected-active",
+                    str(largest_fixture.active_clips),
+                ],
+                env=lifecycle_env,
             )
+
+            osa_verified = (
+                link_audit["static_link_osa_absent"]
+                and lifecycle["idle"]["osa_absent"]
+                and lifecycle["picker_open"]["osa_absent"]
+            )
+            if require_osa_absent and not osa_verified:
+                raise RuntimeError(
+                    "OSA/AppleScript framework was loaded unexpectedly!\n"
+                    f"link_audit={link_audit}\n"
+                    f"idle_osa={lifecycle['idle']['osa_images']}\n"
+                    f"picker_open_osa={lifecycle['picker_open']['osa_images']}"
+                )
 
         return {
             "app_source": str(app_swift),
             "iterations": iterations,
             "warmup": warmup,
             "archived_ratio": archived_ratio,
+            "fixture_format": fixture_format,
             "link_audit": link_audit,
             "stores": stores_report,
-            "lifecycle_store_size": largest_fixture.total_clips,
+            "lifecycle_store_size": largest_fixture.total_clips if lifecycle else None,
             "lifecycle": lifecycle,
             "osa_absent_verified": osa_verified,
         }
@@ -497,26 +538,32 @@ def format_app_tables(report: dict) -> str:
     lines = [
         "### Agent Clip.app Store Refresh & Picker Model",
         "",
-        "| Store Size | File Size | Active Rows | Dirty `ClipStore.refresh()` Med / p95 (ms) | Unchanged Refresh Med / p95 (ms) | `PickerModel.load()` Med / p95 (ms) | Footprint / RSS (MB) |",
-        "| ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Store Size | File Size | Active Rows | Cold Med / p95 (ms) | One-row Edit Med / p95 (ms) | Unchanged Refresh Med / p95 (ms) | `PickerModel.load()` Med / p95 (ms) | Footprint / RSS (MB) |",
+        "| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for size_key in sorted(report["stores"].keys(), key=int):
         st = report["stores"][size_key]
         kb = st["kb"]
         size_label = f"{kb / 1024.0:.2f} MB" if kb >= 1024.0 else f"{kb:.1f} KB"
-        d = st["clip_store_refresh_dirty"]
+        d = st.get("clip_store_refresh_cold") or st["clip_store_refresh_dirty"]
+        edit = st.get("clip_store_refresh_incremental")
+        edit_text = f"{edit['median_ms']:.2f} / {edit['p95_ms']:.2f}" if edit else "n/a"
         u = st["clip_store_refresh_unchanged"]
         m = st["picker_model_load"]
         mem = st["memory"]
         lines.append(
             f"| {st['total_clips']:,} | {size_label} | {st['active_clips']:,} | "
             f"{d['median_ms']:.2f} / {d['p95_ms']:.2f} | "
+            f"{edit_text} | "
             f"{u['median_ms']:.3f} / {u['p95_ms']:.3f} | "
             f"{m['median_ms']:.3f} / {m['p95_ms']:.3f} | "
             f"{mem['phys_footprint_mb']:.2f} / {mem['resident_size_mb']:.2f} |"
         )
 
     lc = report["lifecycle"]
+    if lc is None:
+        link = "passed" if report["link_audit"]["static_link_osa_absent"] else "failed"
+        return "\n".join(lines + ["", f"The static OSA check {link}. Runtime checks were skipped in headless mode."])
     idle = lc["idle"]
     picker = lc["picker_open"]
     link = report["link_audit"]
@@ -528,8 +575,8 @@ def format_app_tables(report: dict) -> str:
             "| Phase | Loaded Images | OSA/AppleScript Loaded | Phys Footprint (MB) | Resident RSS (MB) | Notes |",
             "| :--- | ---: | :--- | ---: | ---: | :--- |",
             f"| Static link (`otool -L`) | - | {'None (PASS)' if link['static_link_osa_absent'] else 'FAIL: ' + ', '.join(link['linked_osa_libraries'])} | - | - | binary {link['binary_bytes'] / 1024.0:.1f} KB |",
-            f"| Idle (`AppDelegate` launched) | {idle['loaded_image_count']} | {'None (PASS)' if idle['osa_absent'] else 'FAIL: ' + ', '.join(idle['osa_images'])} | {idle['memory']['phys_footprint_mb']:.2f} | {idle['memory']['resident_size_mb']:.2f} | frontmost: `{lc['frontmost_app']}` |",
-            f"| Picker Open (`togglePicker()`) | {picker['loaded_image_count']} | {'None (PASS)' if picker['osa_absent'] else 'FAIL: ' + ', '.join(picker['osa_images'])} | {picker['memory']['phys_footprint_mb']:.2f} | {picker['memory']['resident_size_mb']:.2f} | visible={picker['picker_visible']}, open={picker['open_latency_ms']:.2f} ms |",
+            f"| Idle (store loaded) | {idle['loaded_image_count']} | {'None (PASS)' if idle['osa_absent'] else 'FAIL: ' + ', '.join(idle['osa_images'])} | {idle['memory']['phys_footprint_mb']:.2f} | {idle['memory']['resident_size_mb']:.2f} | background process |",
+            f"| Picker open (background panel) | {picker['loaded_image_count']} | {'None (PASS)' if picker['osa_absent'] else 'FAIL: ' + ', '.join(picker['osa_images'])} | {picker['memory']['phys_footprint_mb']:.2f} | {picker['memory']['resident_size_mb']:.2f} | visible={picker['picker_visible']}, open={picker['open_latency_ms']:.2f} ms |",
         ]
     )
     return "\n".join(lines)
@@ -564,6 +611,8 @@ def main(argv: list[str] | None = None) -> int:
         default=DEFAULT_ARCHIVED_RATIO,
         help="Fraction of archived clips in generated stores (default: 0.95).",
     )
+    parser.add_argument("--refresh-only", action="store_true", help="Skip the GUI and runtime OSA checks.")
+    parser.add_argument("--fixture-format", choices=("current", "legacy"), default="current")
     parser.add_argument("--json-out", type=Path, default=None, help="Optional JSON output path.")
     args = parser.parse_args(argv)
 
@@ -576,6 +625,8 @@ def main(argv: list[str] | None = None) -> int:
         iterations=args.iterations,
         warmup=args.warmup,
         archived_ratio=args.archived_ratio,
+        fixture_format=args.fixture_format,
+        refresh_only=args.refresh_only,
     )
     print(format_app_tables(report))
     if args.json_out is not None:
