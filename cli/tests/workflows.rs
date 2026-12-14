@@ -493,6 +493,34 @@ fn mcp_server_handles_initialize_queue_status_replace_and_list() {
 }
 
 #[test]
+fn run_reports_signalled_non_tty_children_and_rejects_nul_before_delivery() {
+    let s = Sandbox::new("run-termination");
+    s.out(&["add"], "kill -TERM $$");
+    for args in [vec!["run", "1", "--yes", "--capture"], vec!["run", "1", "--yes"]] {
+        let status = s
+            .command(&s.cwd, &args)
+            .env("SHELL", "/bin/sh")
+            .output()
+            .unwrap()
+            .status;
+        assert_eq!(status.code(), Some(143));
+        assert_eq!(s.clips()[0]["exit_code"], 143);
+    }
+    // The CLI already rejects NUL on add. Also defend against imported records.
+    let mut clips = s.clips();
+    clips.push(json!({"id":2,"cmd":"echo a\0b","copies":[]}));
+    fs::write(
+        s.store.join("clips.jsonl"),
+        clips.iter().map(|c| format!("{c}\n")).collect::<String>(),
+    )
+    .unwrap();
+    let rejected = s.run(&["run", "2", "--yes"], "");
+    assert!(!rejected.status.success());
+    assert!(String::from_utf8_lossy(&rejected.stderr).contains("no usable command"));
+    assert_eq!(s.clips()[1]["copies"], json!([]));
+}
+
+#[test]
 fn run_captures_scrubbed_output_and_duration() {
     let s = Sandbox::new("run-capture");
     s.out(&["add", "-p", "demo"], "echo hello ghp_1234567890abcdef");

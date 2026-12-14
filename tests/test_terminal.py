@@ -21,13 +21,32 @@ PROMPT = b"cancel: "
 
 
 class Terminal:
-    def __init__(self, root, env, args):
+    def __init__(self, root, env, args, check_restore=False):
         self.buffer = b""
         self.pid, self.fd = pty.fork()
         if not self.pid:
             try:
                 os.chdir(root)
                 fcntl.ioctl(1, termios.TIOCSWINSZ, struct.pack("HHHH", 35, 200, 0, 0))
+                if check_restore:
+                    # Keep a shell-like parent on the slave side. The master can
+                    # lose its attributes as soon as the last slave closes.
+                    saved = termios.tcgetattr(1)
+                    child = os.fork()
+                    if child:
+                        _, status = os.waitpid(child, 0)
+                        actual = termios.tcgetattr(1)
+                        # Darwin sets PENDIN when switching back to canonical
+                        # mode. This is pending input state, not a user option.
+                        for state in (saved, actual):
+                            state[3] &= ~termios.PENDIN
+                        if actual != saved:
+                            diff = [(i, a, b) for i, (a, b) in enumerate(zip(saved, actual)) if a != b]
+                            os.write(1, f"terminal settings changed: {diff}\n".encode())
+                            os._exit(99)
+                        os.write(1, b"terminal restored\n")
+                        os._exit(os.waitstatus_to_exitcode(status) & 255)
+                    (root / "terminal-child").write_text(str(os.getpid()))
                 os.execve(BIN, [str(BIN), *args], env)
             finally:
                 os._exit(127)
@@ -81,8 +100,8 @@ class TerminalTests(unittest.TestCase):
                         PATH="/usr/bin:/bin", TERM="xterm-256color", LC_ALL="en_US.UTF-8",
                         XDG_CONFIG_HOME=str(self.root / "xdg"), AGENT_CLIP_DIR=str(self.root / "store"))
 
-    def terminal(self, *args):
-        term = Terminal(self.root, self.env, args)
+    def terminal(self, *args, check_restore=False):
+        term = Terminal(self.root, self.env, args, check_restore=check_restore)
         self.addCleanup(term.close)
         return term
 
@@ -197,6 +216,33 @@ class TerminalTests(unittest.TestCase):
         self.assertEqual(self.status()["status"], "succeeded")
         self.assertEqual(self.status("@2")["copies"], [])
 
+    def test_shutdown_restores_idle_picker_prompt_and_running_terminal(self):
+        self.cli("add", text="printf 'waiting for input! '; read -r answer")
+        for args, marker, sig in [
+            (("pick",), FRAME, signal.SIGHUP),
+            (("run", "@1"), PROMPT, signal.SIGTERM),
+            (("run", "@1", "--yes"), b"waiting for input! ", signal.SIGTERM),
+        ]:
+            with self.subTest(args=args):
+                term = self.terminal(*args, check_restore=True)
+                term.read(marker)
+                target = int((self.root / "terminal-child").read_text())
+                os.kill(target, sig)
+                code, output = term.finish()
+                self.assertIn(b"terminal restored", output)
+                self.assertEqual(code, 128 + sig, output)
+                if args[0] == "pick":
+                    self.assertIn(b"\x1b[?25h\x1b[?1049l", output)
+                self.assertNotIn("exit_code", self.status())
+
+    def test_shell_lookup_and_full_pty_output(self):
+        self.env["SHELL"] = "sh"
+        self.cli("add", text="printf '%060000d' 0")
+        term = self.terminal("run", "@1", "--yes")
+        code, output = term.finish()
+        self.assertEqual(code, 0, output[-200:])
+        self.assertIn(b"0" * 60000, output)
+
     def test_runner_forwards_interactive_input(self):
         self.cli("add", text='printf "name? "; read -r name; echo "hello $name"')
         term = self.terminal("run", "@1", "--capture")
@@ -224,8 +270,14 @@ class TerminalTests(unittest.TestCase):
         waiter = self.terminal("wait", "@1", "--agent", "badge", "--timeout", "1.3")
         self.assertIn(b"badge waiting", term.read(FRAME))
         self.assertEqual(waiter.finish()[0], 124)
-        self.assertNotIn(b"badge waiting", term.read(FRAME))
-        self.assertIn(b"[redacted]", term.read(FRAME))
+        # The marker deadline and its removal can cause separate redraws.
+        # Require both transitions, without assuming one frame per transition.
+        unpinned = term.read(FRAME)
+        self.assertNotIn(b"badge waiting", unpinned)
+        self.assertIn(b"countdown", unpinned)
+        redacted = term.read(b"[redacted]", timeout=4) + term.read(FRAME)
+        self.assertNotIn(b"badge waiting", redacted)
+        self.assertNotIn(b"countdown", redacted.split(b"[redacted]")[-1])
         term.send(b"\r")
         self.assertNotEqual(term.finish()[0], 0)
         self.assertEqual(self.status()["copies"], [])

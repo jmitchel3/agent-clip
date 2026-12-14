@@ -6,8 +6,8 @@
 
 use super::{
     current_period, detect_project, die, file_stamp, format_clip_label, format_label_with_short, format_short_id,
-    herdr, parse, paths, period_yymm, py_strip, safety, try_lock, visible, waiters, watch, ClipRef, ReviewKey, Store,
-    PROJECT,
+    herdr, parse, paths, period_yymm, py_strip, safety, terminal, try_lock, visible, waiters, watch, ClipRef,
+    ReviewKey, Store, PROJECT,
 };
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -24,7 +24,7 @@ const RESULTS: usize = 200;
 /// Raw mode plus the alternate screen on /dev/tty; both undone on drop.
 struct Term {
     tty: File,
-    orig: libc::termios,
+    _raw: terminal::RawMode,
 }
 
 impl Term {
@@ -34,17 +34,8 @@ impl Term {
             .write(true)
             .open("/dev/tty")
             .unwrap_or_else(|e| die(&format!("pick needs a terminal: {e}")));
-        let fd = tty.as_raw_fd();
-        let mut orig: libc::termios = unsafe { std::mem::zeroed() };
-        if unsafe { libc::tcgetattr(fd, &mut orig) } != 0 {
-            die("pick needs a terminal");
-        }
-        let mut raw = orig;
-        unsafe {
-            libc::cfmakeraw(&mut raw);
-            libc::tcsetattr(fd, libc::TCSANOW, &raw);
-        }
-        let mut t = Term { tty, orig };
+        let raw = terminal::RawMode::enter(&tty).unwrap_or_else(|e| die(&format!("cannot set terminal mode: {e}")));
+        let mut t = Term { tty, _raw: raw };
         t.write("\x1b[?1049h\x1b[?25l");
         t
     }
@@ -95,7 +86,6 @@ impl Term {
 impl Drop for Term {
     fn drop(&mut self) {
         self.write("\x1b[?25h\x1b[?1049l");
-        unsafe { libc::tcsetattr(self.tty.as_raw_fd(), libc::TCSANOW, &self.orig) };
     }
 }
 
@@ -984,7 +974,12 @@ pub fn cmd_pick(args: &[String]) {
         .and_then(|mut w| {
             w.add_read_fd(term.tty.as_raw_fd())?;
             w.watch_waiters(&waiters_dir)?;
-            let _ = w.add_sigwinch();
+            let _ = w.add_signal(libc::SIGWINCH);
+            // A signal arriving between the stop check and kevent must also
+            // wake an idle picker without introducing a polling interval.
+            for signal in terminal::STOP_SIGNALS {
+                w.add_signal(signal)?;
+            }
             Ok(w)
         })
         .ok();
@@ -996,6 +991,9 @@ pub fn cmd_pick(args: &[String]) {
     let mut dirty = true;
 
     'run: loop {
+        if terminal::stop_signal().is_some() {
+            break;
+        }
         // Reload before drawing, never between drawing and acting on a key.
         let current = stamp();
         if current != seen || pk.next_deadline.is_some_and(|t| super::now() >= t) {
@@ -1042,7 +1040,7 @@ pub fn cmd_pick(args: &[String]) {
             size = term.size();
             dirty = true;
         }
-        if bytes.is_empty() {
+        if bytes.is_empty() || terminal::stop_signal().is_some() {
             continue;
         }
         dirty = true;
@@ -1211,6 +1209,9 @@ pub fn cmd_pick(args: &[String]) {
         }
     }
     drop(term);
+    if let Some(signal) = terminal::stop_signal() {
+        std::process::exit(128 + signal);
+    }
     match chosen {
         Some(review) => {
             // The locked delivery checks this exact token before writing stdout.

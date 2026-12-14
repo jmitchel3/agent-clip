@@ -7,18 +7,19 @@
 
 use super::{
     current_period, detect_project, die, directory_identity, emit, herdr, lock, parse, paths, py_strip, require_ready,
-    safety, same_directory, visible, workflow, Clip, GroupBlockers, Store, PROJECT,
+    safety, same_directory, terminal, visible, workflow, Clip, GroupBlockers, Store, PROJECT,
 };
 use std::ffi::CString;
-use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, IsTerminal, Read, Write};
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, IsTerminal, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 static WINCH_FLAG: AtomicBool = AtomicBool::new(false);
 
@@ -393,42 +394,59 @@ fn confirm_on_tty(clip: &Clip, cmd: &str, no_cd: bool) -> Confirm {
         let _ = writeln!(tty, "  {}", safety::review_line(line));
     }
     let _ = writeln!(tty, "\x1b[2m────────────────────────────────────────────────\x1b[0m");
+    let raw = terminal::RawMode::enter(&tty).unwrap_or_else(|e| die(&format!("cannot set terminal mode: {e}")));
     let _ = write!(tty, "[Enter] run · [e] edit · [s] skip · [q] cancel: ");
     let _ = tty.flush();
-
     let fd = tty.as_raw_fd();
-    let mut orig: libc::termios = unsafe { std::mem::zeroed() };
-    if unsafe { libc::tcgetattr(fd, &mut orig) } == 0 {
-        let mut raw = orig;
-        unsafe {
-            libc::cfmakeraw(&mut raw);
-            libc::tcsetattr(fd, libc::TCSANOW, &raw);
-        }
-        let mut b = [0u8; 1];
-        let got = tty.read(&mut b).unwrap_or(0);
-        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &orig) };
-        let _ = writeln!(tty);
-        if got == 0 {
-            return Confirm::Quit;
-        }
-        match b[0] {
-            b'\r' | b'\n' | b'y' | b'Y' => Confirm::Run,
-            b'e' | b'E' => Confirm::Edit,
-            b's' | b'S' => Confirm::Skip,
-            _ => Confirm::Quit,
-        }
-    } else {
-        let mut line = String::new();
-        if io::BufReader::new(&tty).read_line(&mut line).unwrap_or(0) == 0 {
-            return Confirm::Quit;
-        }
-        match line.trim().to_ascii_lowercase().as_str() {
-            "" | "y" | "yes" => Confirm::Run,
-            "e" | "edit" => Confirm::Edit,
-            "s" | "skip" => Confirm::Skip,
-            _ => Confirm::Quit,
+    let mut input = [0u8; 1];
+    while terminal::stop_signal().is_none() {
+        match super::watch::readable([fd], Duration::from_millis(200)) {
+            Ok([false]) => continue,
+            Ok([true]) => match tty.read(&mut input) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                _ => break,
+            },
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
     }
+    // A cursor key starts with Escape. Its other bytes must not leak back
+    // into the caller's line editor when it cancels this prompt.
+    if input[0] == 0x1b {
+        unsafe { libc::tcflush(fd, libc::TCIFLUSH) };
+    }
+    drop(raw);
+    let _ = writeln!(tty);
+    if let Some(signal) = terminal::stop_signal() {
+        exit(128 + signal);
+    }
+    match input[0] {
+        b'\r' | b'\n' | b'y' | b'Y' => Confirm::Run,
+        b'e' | b'E' => Confirm::Edit,
+        b's' | b'S' => Confirm::Skip,
+        _ => Confirm::Quit,
+    }
+}
+
+fn status_code(status: std::process::ExitStatus) -> i32 {
+    status
+        .code()
+        .or_else(|| status.signal().map(|signal| 128 + signal))
+        .unwrap_or(1)
+}
+
+// A PTY can accept fewer bytes than were read. Forward the rest before
+// accepting more input, unless the user is shutting down.
+fn forward(to: &mut File, mut bytes: &[u8]) -> io::Result<()> {
+    while !bytes.is_empty() && terminal::stop_signal().is_none() {
+        match to.write(bytes) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => bytes = &bytes[n..],
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// Runs `cmd` inside a real PTY attached to the current controlling terminal so interactive
@@ -462,36 +480,36 @@ fn run_in_pty(cmd: &str, cwd: Option<&Path>, capture: bool) -> (i32, String) {
                 let cut = combined.len() - MAX_CAPTURE_BYTES;
                 combined.drain(..combined.ceil_char_boundary(cut));
             }
-            return (out.status.code().unwrap_or(1), combined);
+            return (status_code(out.status), combined);
         }
         let status = c.status().unwrap_or_else(|e| die(&format!("cannot run command: {e}")));
-        return (status.code().unwrap_or(1), String::new());
+        return (status_code(status), String::new());
     }
 
-    let tty = tty_fd.unwrap();
+    let mut tty = tty_fd.unwrap();
     let tfd = tty.as_raw_fd();
-    let mut orig_termios: libc::termios = unsafe { std::mem::zeroed() };
-    let saved_termios = unsafe { libc::tcgetattr(tfd, &mut orig_termios) == 0 };
-
+    // Resolve PATH components before fork so a bare SHELL works without
+    // allocating in the child. Relative entries are interpreted after chdir.
+    let candidates: Vec<CString> = if shell.contains('/') {
+        vec![CString::new(shell.as_str()).unwrap_or_else(|_| die("invalid shell"))]
+    } else {
+        let path = std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into());
+        std::env::split_paths(&path)
+            .filter_map(|dir| CString::new(dir.join(&shell).as_os_str().as_bytes()).ok())
+            .collect()
+    };
     let c_shell = CString::new(shell).unwrap_or_else(|_| die("invalid shell"));
     let c_flag = CString::new("-c").unwrap();
     let c_cmd = CString::new(cmd).unwrap_or_else(|_| die("invalid command"));
     let c_dir = cwd.map(|dir| CString::new(dir.as_os_str().as_bytes()).unwrap_or_else(|_| die("invalid directory")));
+    let raw = terminal::RawMode::enter(&tty).unwrap_or_else(|e| die(&format!("cannot set terminal mode: {e}")));
+    let mut orig_termios = raw.original_settings();
     let mut master: RawFd = -1;
-    let pid = unsafe {
-        libc::forkpty(
-            &mut master,
-            std::ptr::null_mut(),
-            if saved_termios {
-                &mut orig_termios
-            } else {
-                std::ptr::null_mut()
-            },
-            &mut ws,
-        )
-    };
+    let pid = unsafe { libc::forkpty(&mut master, std::ptr::null_mut(), &mut orig_termios, &mut ws) };
     if pid < 0 {
-        die(&format!("forkpty failed: {}", io::Error::last_os_error()));
+        let error = io::Error::last_os_error();
+        drop(raw);
+        die(&format!("forkpty failed: {error}"));
     }
     if pid == 0 {
         // The directory may disappear between confirmation and fork. Never fall
@@ -507,25 +525,23 @@ fn run_in_pty(cmd: &str, cwd: Option<&Path>, capture: bool) -> (i32, String) {
             }
         }
         let argv = [c_shell.as_ptr(), c_flag.as_ptr(), c_cmd.as_ptr(), std::ptr::null()];
+        for path in &candidates {
+            unsafe { libc::execv(path.as_ptr(), argv.as_ptr()) };
+        }
+        let message = b"agent-clip: cannot start the configured shell\n";
         unsafe {
-            libc::execv(c_shell.as_ptr(), argv.as_ptr());
+            libc::write(libc::STDERR_FILENO, message.as_ptr().cast(), message.len());
             libc::_exit(127);
         }
     }
 
-    // Put host tty into raw mode while forwarding bytes to/from PTY master.
-    if saved_termios {
-        let mut raw = orig_termios;
-        unsafe {
-            libc::cfmakeraw(&mut raw);
-            libc::tcsetattr(tfd, libc::TCSANOW, &raw);
-        }
-    }
+    // SAFETY: only the parent owns the newly created PTY master.
+    let mut peer = unsafe { File::from_raw_fd(master) };
     let prev_winch = unsafe { libc::signal(libc::SIGWINCH, handle_winch as libc::sighandler_t) };
 
     let mut captured: Vec<u8> = Vec::new();
     let mut buf = [0u8; 4096];
-    loop {
+    while terminal::stop_signal().is_none() {
         if WINCH_FLAG.swap(false, Ordering::Relaxed) {
             let mut nws: libc::winsize = unsafe { std::mem::zeroed() };
             if unsafe { libc::ioctl(tfd, libc::TIOCGWINSZ, &mut nws) == 0 } {
@@ -539,12 +555,16 @@ fn run_in_pty(cmd: &str, cwd: Option<&Path>, capture: bool) -> (i32, String) {
                 Err(_) => break,
             };
         if output_ready {
-            let n = unsafe { libc::read(master, buf.as_mut_ptr().cast(), buf.len()) };
-            if n <= 0 {
+            let n = match peer.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            let slice = &buf[..n];
+            if forward(&mut tty, slice).is_err() {
                 break;
             }
-            let slice = &buf[..n as usize];
-            let _ = unsafe { libc::write(tfd, slice.as_ptr().cast(), slice.len()) };
             if capture {
                 captured.extend_from_slice(slice);
                 if captured.len() > MAX_CAPTURE_BYTES * 2 {
@@ -554,20 +574,23 @@ fn run_in_pty(cmd: &str, cwd: Option<&Path>, capture: bool) -> (i32, String) {
             }
         }
         if input_ready {
-            let n = unsafe { libc::read(tfd, buf.as_mut_ptr().cast(), buf.len()) };
-            if n > 0 {
-                let _ = unsafe { libc::write(master, buf.as_ptr().cast(), n as usize) };
+            let n = match tty.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            };
+            if forward(&mut peer, &buf[..n]).is_err() {
+                break;
             }
         }
     }
-
-    unsafe {
-        libc::close(master);
-        libc::signal(libc::SIGWINCH, prev_winch);
-        if saved_termios {
-            libc::tcsetattr(tfd, libc::TCSANOW, &orig_termios);
-        }
+    if let Some(signal) = terminal::stop_signal() {
+        unsafe { libc::kill(pid, signal) };
     }
+    drop(peer);
+    unsafe { libc::signal(libc::SIGWINCH, prev_winch) };
+    drop(raw);
 
     let mut status: libc::c_int = 0;
     while unsafe { libc::waitpid(pid, &mut status, 0) } < 0 {
@@ -576,13 +599,10 @@ fn run_in_pty(cmd: &str, cwd: Option<&Path>, capture: bool) -> (i32, String) {
             die(&format!("cannot collect command status: {error}"));
         }
     }
-    let code = if libc::WIFEXITED(status) {
-        libc::WEXITSTATUS(status)
-    } else if libc::WIFSIGNALED(status) {
-        128 + libc::WTERMSIG(status)
-    } else {
-        1
-    };
+    if let Some(signal) = terminal::stop_signal() {
+        exit(128 + signal);
+    }
+    let code = status_code(std::process::ExitStatus::from_raw(status));
 
     if captured.len() > MAX_CAPTURE_BYTES {
         let drop_n = captured.len() - MAX_CAPTURE_BYTES;

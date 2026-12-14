@@ -193,11 +193,9 @@ impl StoreWatch {
         register(self.kq, &ev)
     }
 
-    pub fn add_sigwinch(&self) -> io::Result<()> {
-        // Ensure SIGWINCH does not interrupt syscalls while kqueue delivers it cleanly.
-        unsafe { libc::signal(libc::SIGWINCH, libc::SIG_IGN) };
+    pub fn add_signal(&self, signal: i32) -> io::Result<()> {
         let ev = libc::kevent {
-            ident: libc::SIGWINCH as libc::uintptr_t,
+            ident: signal as libc::uintptr_t,
             filter: libc::EVFILT_SIGNAL,
             flags: libc::EV_ADD | libc::EV_ENABLE,
             fflags: 0,
@@ -236,7 +234,7 @@ impl StoreWatch {
             match ev.filter {
                 libc::EVFILT_VNODE => out.store = true,
                 libc::EVFILT_READ => out.tty = true,
-                libc::EVFILT_SIGNAL => out.resized = true,
+                libc::EVFILT_SIGNAL if ev.ident == libc::SIGWINCH as libc::uintptr_t => out.resized = true,
                 _ => {}
             }
         }

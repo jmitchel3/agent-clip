@@ -25,6 +25,7 @@ mod mcp;
 mod pick;
 mod run;
 mod safety;
+mod terminal;
 mod waiters;
 mod watch;
 mod workflow;
