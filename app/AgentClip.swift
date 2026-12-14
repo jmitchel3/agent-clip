@@ -2296,87 +2296,124 @@ struct ToastView: View {
     @ObservedObject var model: ToastModel
     var actions: ToastActions
 
+    private func queueNavigation(_ content: ToastModel.Content) -> some View {
+        HStack(spacing: 2) {
+            Button { actions.onStep(-1) } label: {
+                Image(systemName: "chevron.left").font(.system(size: 9, weight: .bold))
+                    .frame(width: 16, height: 16).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+            Text("\(content.queueIndex + 1)/\(content.queueCount)")
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(.secondary)
+            Button { actions.onStep(1) } label: {
+                Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold))
+                    .frame(width: 16, height: 16).contentShape(Rectangle())
+            }.buttonStyle(.plain)
+        }
+        .foregroundStyle(.secondary)
+    }
+
+    private func header(_ content: ToastModel.Content, copied: Bool, danger: Bool) -> some View {
+        let symbol = copied ? "checkmark.circle.fill" : danger ? "exclamationmark.triangle.fill" : "doc.on.clipboard.fill"
+        let iconColor: Color = copied ? .green : danger ? .red : .accentColor
+        let titleColor: Color = copied ? .green : danger ? .red : .primary
+        return HStack(spacing: 6) {
+            Image(systemName: symbol).foregroundStyle(iconColor)
+            Text(content.title).font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(titleColor)
+                .lineLimit(1)
+            if let waiter = content.waiterLabel {
+                Text("⏳ \(waiter)")
+                    .font(.system(size: 9, weight: .semibold))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .foregroundStyle(.white)
+                    .background(Capsule().fill(Color.indigo))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+            if content.style == .pending && content.queueCount > 1 {
+                queueNavigation(content)
+            }
+            if content.style != .info {
+                Button {
+                    let all = NSEvent.modifierFlags.contains(.option)
+                    actions.onClose(all)
+                } label: {
+                    Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(.secondary)
+                        .frame(width: 16, height: 16)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Dismiss clip (⌥-click to dismiss all)")
+            }
+        }
+    }
+
+    private func badge(_ label: String, color: Color) -> some View {
+        Text(label)
+            .font(.system(size: 9, weight: .semibold))
+            .padding(.horizontal, 5).padding(.vertical, 1)
+            .foregroundStyle(color)
+            .background(Capsule().fill(color.opacity(0.16)))
+    }
+
+    @ViewBuilder
+    private func badges(_ content: ToastModel.Content) -> some View {
+        if content.riskLevel != .none || content.sensitive || content.differentDir {
+            let reason = content.riskReason.map { ": \($0)" } ?? ""
+            HStack(spacing: 5) {
+                if content.riskLevel == .danger {
+                    badge("Destructive" + reason, color: .red)
+                } else if content.riskLevel == .caution {
+                    badge("Caution" + reason, color: .orange)
+                }
+                if content.sensitive { badge("Secret", color: .purple) }
+                if content.differentDir { badge("Different dir", color: .orange) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func controls(_ content: ToastModel.Content, danger: Bool) -> some View {
+        if content.style == .pending {
+            HStack(spacing: 6) {
+                if danger {
+                    Button("Review & Copy") { actions.onPreview() }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.red)
+                } else {
+                    Button("Preview") { actions.onPreview() }
+                    if content.differentDir {
+                        Button("Copy + cd") { actions.onCopyWithCD() }
+                    }
+                }
+                Button("Archive") { actions.onArchive() }
+                Spacer()
+            }
+            .controlSize(.mini)
+        } else if content.style == .copied {
+            HStack(spacing: 6) {
+                Button("✓ Done") { actions.onMarkDone() }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.green)
+                Button("✗ Failed") { actions.onMarkFailed() }
+                Spacer()
+            }
+            .controlSize(.mini)
+        }
+    }
+
     var body: some View {
         let content = model.content
         let copied = content.style == .copied
         let danger = content.style == .pending && content.riskLevel == .danger
+        let wash = danger ? Color.red.opacity(0.08) : Color.green.opacity(model.flash ? 0.25 : copied ? 0.08 : 0)
+        let border = danger ? Color.red.opacity(0.7) : copied ? Color.green.opacity(0.7) : Color.primary.opacity(0.08)
+        let width: CGFloat = copied || danger ? 1.5 : 1
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Image(systemName: copied ? "checkmark.circle.fill" : danger ? "exclamationmark.triangle.fill" : "doc.on.clipboard.fill")
-                    .foregroundStyle(copied ? Color.green : danger ? Color.red : Color.accentColor)
-                Text(content.title).font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(copied ? Color.green : danger ? Color.red : Color.primary)
-                    .lineLimit(1)
-                if let waiter = content.waiterLabel {
-                    Text("⏳ \(waiter)")
-                        .font(.system(size: 9, weight: .semibold))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .foregroundStyle(.white)
-                        .background(Capsule().fill(Color.indigo))
-                        .lineLimit(1)
-                }
-                Spacer(minLength: 4)
-                if content.style == .pending && content.queueCount > 1 {
-                    HStack(spacing: 2) {
-                        Button { actions.onStep(-1) } label: {
-                            Image(systemName: "chevron.left").font(.system(size: 9, weight: .bold))
-                                .frame(width: 16, height: 16).contentShape(Rectangle())
-                        }.buttonStyle(.plain)
-                        Text("\(content.queueIndex + 1)/\(content.queueCount)")
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                        Button { actions.onStep(1) } label: {
-                            Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold))
-                                .frame(width: 16, height: 16).contentShape(Rectangle())
-                        }.buttonStyle(.plain)
-                    }
-                    .foregroundStyle(.secondary)
-                }
-                if content.style != .info {
-                    Button {
-                        let all = NSEvent.modifierFlags.contains(.option)
-                        actions.onClose(all)
-                    } label: {
-                        Image(systemName: "xmark").font(.system(size: 10, weight: .bold)).foregroundStyle(.secondary)
-                            .frame(width: 16, height: 16)
-                            .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .help("Dismiss clip (⌥-click to dismiss all)")
-                }
-            }
-            if content.riskLevel != .none || content.sensitive || content.differentDir {
-                HStack(spacing: 5) {
-                    if content.riskLevel == .danger {
-                        Text("Destructive\(content.riskReason.map { ": \($0)" } ?? "")")
-                            .font(.system(size: 9, weight: .semibold))
-                            .padding(.horizontal, 5).padding(.vertical, 1)
-                            .foregroundStyle(.red)
-                            .background(Capsule().fill(Color.red.opacity(0.16)))
-                    } else if content.riskLevel == .caution {
-                        Text("Caution\(content.riskReason.map { ": \($0)" } ?? "")")
-                            .font(.system(size: 9, weight: .semibold))
-                            .padding(.horizontal, 5).padding(.vertical, 1)
-                            .foregroundStyle(.orange)
-                            .background(Capsule().fill(Color.orange.opacity(0.16)))
-                    }
-                    if content.sensitive {
-                        Text("Secret")
-                            .font(.system(size: 9, weight: .semibold))
-                            .padding(.horizontal, 5).padding(.vertical, 1)
-                            .foregroundStyle(.purple)
-                            .background(Capsule().fill(Color.purple.opacity(0.16)))
-                    }
-                    if content.differentDir {
-                        Text("Different dir")
-                            .font(.system(size: 9, weight: .semibold))
-                            .padding(.horizontal, 5).padding(.vertical, 1)
-                            .foregroundStyle(.orange)
-                            .background(Capsule().fill(Color.orange.opacity(0.16)))
-                    }
-                }
-            }
+            header(content, copied: copied, danger: danger)
+            badges(content)
             if !content.cmd.isEmpty {
                 Text(content.displayCmd)
                     .font(.system(size: 12, design: .monospaced))
@@ -2391,32 +2428,7 @@ struct ToastView: View {
             if !content.note.isEmpty {
                 Text(content.note).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(2)
             }
-            if content.style == .pending {
-                HStack(spacing: 6) {
-                    if danger {
-                        Button("Review & Copy") { actions.onPreview() }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.red)
-                    } else {
-                        Button("Preview") { actions.onPreview() }
-                        if content.differentDir {
-                            Button("Copy + cd") { actions.onCopyWithCD() }
-                        }
-                    }
-                    Button("Archive") { actions.onArchive() }
-                    Spacer()
-                }
-                .controlSize(.mini)
-            } else if content.style == .copied {
-                HStack(spacing: 6) {
-                    Button("✓ Done") { actions.onMarkDone() }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.green)
-                    Button("✗ Failed") { actions.onMarkFailed() }
-                    Spacer()
-                }
-                .controlSize(.mini)
-            }
+            controls(content, danger: danger)
             if !content.footer.isEmpty {
                 Text(content.footer).font(.system(size: 10)).foregroundStyle(.tertiary)
             }
@@ -2424,12 +2436,8 @@ struct ToastView: View {
         .padding(12)
         .frame(width: 400, alignment: .leading)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
-        .background(RoundedRectangle(cornerRadius: 12).fill(
-            danger ? Color.red.opacity(0.08) : Color.green.opacity(model.flash ? 0.25 : copied ? 0.08 : 0)
-        ))
-        .overlay(RoundedRectangle(cornerRadius: 12)
-            .strokeBorder(danger ? Color.red.opacity(0.7) : copied ? Color.green.opacity(0.7) : Color.primary.opacity(0.08),
-                          lineWidth: (copied || danger) ? 1.5 : 1))
+        .background(RoundedRectangle(cornerRadius: 12).fill(wash))
+        .overlay(RoundedRectangle(cornerRadius: 12).strokeBorder(border, lineWidth: width))
         .contentShape(Rectangle())
         .gesture(
             DragGesture(minimumDistance: 0)
