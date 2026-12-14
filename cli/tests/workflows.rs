@@ -915,3 +915,14 @@ fn mcp_filters_before_limiting_and_serves_requests_while_waiting() {
     assert_eq!(reply(5)["result"]["isError"], true);
     assert_eq!(s.status("1")["cmd"], "echo new");
 }
+
+#[test]
+fn versions_match_cli_mcp_and_herdr() {
+    let s = Sandbox::new("versions");
+    let version = env!("CARGO_PKG_VERSION");
+    assert_eq!(s.out(&["--version"], "").trim(), format!("agent-clip {version}"));
+    let response = mcp_replies(&s, &[json!({"jsonrpc":"2.0","id":1,"method":"initialize"})]);
+    assert_eq!(response[0]["result"]["serverInfo"]["version"], version);
+    let plugin = include_str!("../../herdr/herdr-plugin.toml");
+    assert!(plugin.lines().any(|line| line == format!("version = \"{version}\"")));
+}

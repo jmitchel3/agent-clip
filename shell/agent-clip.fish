@@ -4,12 +4,14 @@
 function ac --description "Load a queued agent-clip command onto the prompt"
     set -l payload
     if test (count $argv) -gt 0; and test "$argv[1]" = "-i" -o "$argv[1]" = "--pick"
-        set payload (agent-clip pick $argv[2..-1])
+        set payload (agent-clip pick $argv[2..-1] | string collect)
+        set -f result $pipestatus[1]
     else
-        set payload (agent-clip pull $argv)
+        set payload (agent-clip pull $argv | string collect)
+        set -f result $pipestatus[1]
     end
-    or return $status
-    commandline -r -- (string join \n $payload)
+    test "$result" -eq 0; or return $result
+    commandline -r -- "$payload"; or return $status
     commandline -f repaint
 end
 

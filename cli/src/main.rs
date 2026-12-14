@@ -29,11 +29,13 @@ mod waiters;
 mod watch;
 mod workflow;
 
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 const USAGE: &str =
     "usage: agent-clip {add,ls,show,copy,pull,pick,run,edit,next,status,wait,done,failed,requeue,restore,replace,archive,mv-project,projects,stats,focus,herdr-sync,mcp,doctor,completions} ...
 
 Shared clipboard of shell commands that AI agents hand to the user.
 
+  --version              print the installed CLI version
   add [-n NOTE] [-p PROJECT] [--cwd DIR] [--agent NAME] [--group NAME] [--ephemeral] [--ttl DUR] [-- CMD...]
                          add a command (stdin heredoc, or argv after --)
   list, ls [-p PROJECT] [-a] [-l N] [--status S] [--group G] [--agent A] [--search Q] [--json]
@@ -45,11 +47,11 @@ Shared clipboard of shell commands that AI agents hand to the user.
                          print and mark inserted; defaults to this exact directory
   next --group NAME [-p PROJECT] [--cwd DIR] [--cd]
                          hand off the earliest unfinished step in a group
-  run [ID] [-p PROJECT] [--cwd DIR] [--group NAME] [--capture] [--no-cd] [-n NOTE]
+  run [ID] [-p PROJECT] [--cwd DIR] [--group NAME] [--capture] [--no-cd] [--yes] [-n NOTE]
                          interactively review and execute in a PTY, recording outcome & timing
   edit ID [-n NOTE]      edit a clip in $EDITOR and save as a new revision
   status ID [--json]     inspect delivery/completion status
-  wait ID [--timeout SECONDS] [--agent NAME] [--json]
+  wait ID [--revision N] [--timeout SECONDS] [--agent NAME] [--json]
                          event-driven wait for completion (default 30s; timeout exit code 124)
   done ID [--exit-code N] [--revision N] [--duration-ms N] [-n NOTE] [--edited]
                          record success (or failure for nonzero exit code)
@@ -2290,6 +2292,7 @@ fn cmd_doctor(args: &[String]) {
     let mut out = String::new();
     let mut warnings = 0usize;
 
+    out += &format!("CLI: agent-clip {VERSION} (monthly IDs, groups, revision tokens, PTY runner, MCP)\n");
     out += &format!("Store: {}\n", p.store.display());
     if let Ok(meta) = fs::metadata(&p.store) {
         let mode = meta.permissions().mode() & 0o777;
@@ -2318,6 +2321,23 @@ fn cmd_doctor(args: &[String]) {
     let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
     let app = home.join("Applications/Agent Clip.app");
     if app.exists() {
+        let version = Command::new("/usr/bin/plutil")
+            .args(["-extract", "CFBundleShortVersionString", "raw", "-o", "-"])
+            .arg(app.join("Contents/Info.plist"))
+            .output()
+            .ok()
+            .filter(|out| out.status.success())
+            .and_then(|out| String::from_utf8(out.stdout).ok())
+            .unwrap_or_else(|| "unknown".to_owned());
+        let version = version.trim();
+        if version == VERSION {
+            out += &format!("  ok: Agent Clip.app {version} matches the CLI\n");
+        } else {
+            warnings += 1;
+            out += &format!(
+                "  warn: Agent Clip.app {version} differs from CLI {VERSION}; reinstall both from the same release\n"
+            );
+        }
         let sig = Command::new("/usr/bin/codesign")
             .args(["-dvv", &app.to_string_lossy()])
             .output()
@@ -2480,6 +2500,7 @@ fn main() {
         "mcp" => mcp::cmd_mcp(rest),
         "doctor" => cmd_doctor(rest),
         "completions" => cmd_completions(rest),
+        "-V" | "--version" => println!("agent-clip {VERSION}"),
         "-h" | "--help" => println!("{USAGE}"),
         other => usage_error(&format!("argument action: invalid choice: '{other}'")),
     }
