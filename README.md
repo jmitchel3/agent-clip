@@ -188,7 +188,7 @@ Groups are scoped to the project and exact working directory, and ordered by cli
 
 Use macOS 14 or later. Install the CLI, app, Herdr plugin and shell adapters from the **same release**. Older clients may disagree about group readiness or monthly IDs.
 
-The [v0.3.0 release](https://github.com/jmitchel3/agent-clip/releases/tag/v0.3.0) includes an Apple Silicon ZIP and SHA-256 checksum. The binaries are ad-hoc signed and have no Apple notarization. Keep the extracted directory for the optional plugin and shell adapters. Run its `install.sh` to install the prebuilt pair. If macOS blocks the download or you use an Intel Mac, build from source.
+The [v0.3.0 release](https://github.com/jmitchel3/agent-clip/releases/tag/v0.3.0) includes a universal ZIP for Apple Silicon and Intel, plus a SHA-256 checksum. The binaries are ad-hoc signed and have no Apple notarization. Keep the extracted directory for the optional plugin and shell adapters. Run its `install.sh` to install the prebuilt pair. If macOS blocks the download, build from source.
 
 Building from source requires the Xcode command line tools and Rust. The release was tested with Rust 1.92.
 
@@ -317,6 +317,12 @@ fish --no-config shell/tests.fish
 ```
 
 The model and terminal tests use isolated stores. Both the CLI and Swift suite read [the same lifecycle fixtures](tests/lifecycle.json). The interaction driver requires a GUI login and uses its own named pasteboard. Omit `--functional-only` to enforce the strict 2 ms maximum. See [the macOS workflow](.github/workflows/macos.yml) for clean builds and installation tests.
+
+### Building a distribution
+
+`scripts/package-macos.sh dist` packages the current architecture. For a universal ZIP, install both Rust targets with `rustup target add aarch64-apple-darwin x86_64-apple-darwin` and use `scripts/package-macos.sh dist --universal`. The active Cargo and rustc must use that rustup toolchain. Store each build in a separate output directory.
+
+`python3 tests/test_distribution.py dist -v` verifies the checksum, architectures, signatures, deployment targets and component versions, then tests installation and upgrade in a temporary home. The macOS workflow runs the native tests on Intel for pushes and pull requests. A manual run can select Apple Silicon. Both runners produce the same universal package format.
 
 ## Uninstall
 

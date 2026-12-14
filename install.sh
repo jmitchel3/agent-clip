@@ -28,7 +28,8 @@ if [[ -f "$ROOT/cli/Cargo.toml" ]]; then
 else
   STAGE="$ROOT"
 fi
-codesign --verify --strict "$STAGE/Agent Clip.app"
+codesign --verify --strict --all-architectures "$STAGE/Agent Clip.app"
+codesign --verify --strict --all-architectures "$STAGE/agent-clip"
 VERSION="$(plutil -extract CFBundleShortVersionString raw -o - "$STAGE/Agent Clip.app/Contents/Info.plist")"
 if [[ "$("$STAGE/agent-clip" --version)" != "agent-clip $VERSION" ]] ||
    ! grep -Fxq "version = \"$VERSION\"" "$ROOT/herdr/herdr-plugin.toml"; then

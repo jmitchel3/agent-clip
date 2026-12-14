@@ -5,6 +5,14 @@ on:
     branches: ["**"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      runner:
+        description: Architecture for native macOS tests
+        type: choice
+        default: macos-15
+        options:
+          - macos-15
+          - macos-15-intel
 
 permissions:
   contents: read
@@ -16,7 +24,9 @@ concurrency:
 jobs:
   verify:
     name: Build, test and package
-    runs-on: macos-15
+    # Both hosts build and inspect both slices. Run the automatic checks on
+    # Intel so Apple Silicon queue shortages cannot block every push.
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
     timeout-minutes: 30
     env:
       HOMEBREW_NO_AUTO_UPDATE: '1'
@@ -32,7 +42,8 @@ jobs:
           python-version: '3.13'
       - name: Prepare toolchains
         run: |
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy \
+            --target aarch64-apple-darwin,x86_64-apple-darwin
           brew install fish shellcheck
           swiftc --version
           rustc --version
@@ -50,7 +61,7 @@ jobs:
           fish --no-config shell/tests.fish
       - name: Stage release and test installation in a temporary home
         run: |
-          scripts/package-macos.sh "$RUNNER_TEMP/dist"
+          scripts/package-macos.sh "$RUNNER_TEMP/dist" --universal
           python3 tests/test_distribution.py "$RUNNER_TEMP/dist" -v
       - name: Test terminal input, review races and expiry
         env:
@@ -71,7 +82,7 @@ jobs:
           done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
-          name: agent-clip-macos-${{ runner.arch }}
+          name: agent-clip-macos-universal
           path: |
             ${{ runner.temp }}/dist/*
             ${{ runner.temp }}/current.json
