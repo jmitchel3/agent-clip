@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -22,7 +22,7 @@ const INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// `$HERDR_SOCKET_PATH` inside herdr, else the default session's socket if one is listening.
 pub fn socket() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("HERDR_SOCKET_PATH") {
+    if let Some(p) = std::env::var_os("HERDR_SOCKET_PATH").filter(|p| !p.is_empty()) {
         return Some(PathBuf::from(p));
     }
     let config = std::env::var_os("XDG_CONFIG_HOME")
@@ -81,7 +81,7 @@ impl Client {
             Ok(_) => {
                 let mut v: Value =
                     serde_json::from_str(&resp).map_err(|_| (format!("herdr: bad reply {resp:?}"), false))?;
-                match v.get("error") {
+                match v.get("error").filter(|error| !error.is_null()) {
                     Some(e) => Err((
                         format!(
                             "herdr: {}",
@@ -143,42 +143,68 @@ pub fn context() -> (Option<String>, Option<PathBuf>) {
 
 /// Fire-and-forget sidebar refresh so CLI writes and TUI keypresses never block on socket I/O.
 pub fn trigger_sync_async() {
-    if socket().is_none() {
+    if !socket().is_some_and(|path| path.exists()) {
         return;
     }
     if let Ok(exe) = std::env::current_exe() {
-        let _ = Command::new(exe)
+        if let Ok(mut child) = Command::new(exe)
             .arg("herdr-sync")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .spawn();
+            .spawn()
+        {
+            // The MCP server and docked picker may outlive many syncs.
+            let _ = std::thread::Builder::new().spawn(move || child.wait());
+        }
     }
 }
 
-/// Pending (uncopied, unarchived) clips per space, counting every project open in its panes.
-pub fn sync() -> Result<(), String> {
-    let Some(sock) = socket() else { return Ok(()) };
-    let p = paths();
-    // Non-blocking lock coalesces bursts of concurrent sync triggers.
-    let _ = fs::create_dir_all(&p.dir);
-    let _guard = match OpenOptions::new()
+/// One writer refreshes the sidebar. Record pending work *before* attempting
+/// the lock, and release it *before* checking again. A racing request is then
+/// either covered by this writer's next pass or owns the next refresh itself.
+fn coalesce(dir: &Path, mut refresh: impl FnMut() -> Result<(), String>) -> Result<(), String> {
+    let io_error = |e| format!("herdr sync lock: {e}");
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)
+        .map_err(io_error)?;
+    let lock = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
         .mode(0o600)
-        .open(p.dir.join(".herdr-sync.lock"))
-    {
-        Ok(f) => {
-            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-                return Ok(());
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(dir.join(".herdr-sync.lock"))
+        .map_err(io_error)?;
+    // The dedicated lock's length is a single pending bit. No clip data
+    // is written to it, and a crashed process never leaves a stale owner.
+    lock.set_len(1).map_err(io_error)?;
+    loop {
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            let err = std::io::Error::last_os_error();
+            match err.kind() {
+                std::io::ErrorKind::Interrupted => continue,
+                std::io::ErrorKind::WouldBlock => return Ok(()),
+                _ => return Err(io_error(err)),
             }
-            Some(f)
         }
-        Err(_) => None,
-    };
-    let store = Store::load_active(&p);
-    sync_with_store(&sock, &store)
+        lock.set_len(0).map_err(io_error)?;
+        let result = refresh();
+        if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_UN) } != 0 {
+            return Err(io_error(std::io::Error::last_os_error()));
+        }
+        if lock.metadata().map_err(io_error)?.len() == 0 {
+            return result;
+        }
+    }
+}
+
+pub fn sync() -> Result<(), String> {
+    let Some(sock) = socket() else { return Ok(()) };
+    let p = paths();
+    coalesce(&p.dir, || sync_with_store(&sock, &Store::try_load_active(&p)?))
 }
 
 pub fn sync_with_store(sock: &Path, store: &Store) -> Result<(), String> {
@@ -362,5 +388,46 @@ pub fn cmd_sync(args: &[String]) {
     super::parse(args, &[], false).max_pos(0);
     if let Err(e) = sync() {
         eprintln!("agent-clip: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overlapping_sidebar_requests_get_one_final_refresh() {
+        let dir = std::env::temp_dir().join(format!("ac-sync-{}", std::process::id()));
+        let mut passes = 0;
+        coalesce(&dir, || {
+            passes += 1;
+            if passes == 1 {
+                for _ in 0..3 {
+                    coalesce(&dir, || panic!("a second writer acquired the lock"))?;
+                }
+            }
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(passes, 2);
+        fs::remove_file(dir.join(".herdr-sync.lock")).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn sidebar_accepts_null_error_but_reports_real_errors() {
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let mut rpc = Client::new(Path::new("unused"), SYNC_TIMEOUT);
+        rpc.stream = Some(client);
+        for (reply, expected) in [
+            (json!({"result":{"panes":[]},"error":null}), Ok(json!({"panes":[]}))),
+            (
+                json!({"error":{"message":"offline"}}),
+                Err("herdr: offline".to_string()),
+            ),
+        ] {
+            writeln!(server, "{reply}").unwrap();
+            assert_eq!(rpc.request("pane.list", json!({})), expected);
+        }
     }
 }

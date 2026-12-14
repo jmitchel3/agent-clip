@@ -476,7 +476,7 @@ class HerdrPeer(socketserver.StreamRequestHandler):
             if reports == {"active": "📋 2", "empty": None}:
                 self.server.ack.touch()
             result = {}
-        self.wfile.write(json.dumps({"result": result}).encode() + b"\n")
+        self.wfile.write(json.dumps({"result": result, "error": None}).encode() + b"\n")
 
 
 def main():

@@ -697,7 +697,7 @@ func herdrRequest(_ method: String, _ params: Clip = [:]) -> Clip? {
         if let end = buf[..<n].firstIndex(of: 10) {
             data.append(buf, count: end)
             guard let reply = (try? JSONSerialization.jsonObject(with: data)) as? Clip,
-                  reply["error"] == nil else { return nil }
+                  reply["error"] == nil || reply["error"] is NSNull else { return nil }
             return reply["result"] as? Clip ?? [:]
         }
         data.append(buf, count: n)
