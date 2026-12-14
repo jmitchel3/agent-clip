@@ -18,7 +18,7 @@ agent-clip gives every agent session one shared queue. Agents drop commands in. 
 - **One clipboard for every agent.** All sessions write to `~/.agent-clip/clips.jsonl`.
 - **Sorted by project, with worktree context.** Worktrees share a project tab, while each command retains its exact directory, worktree root, and branch. Identical commands in different folders stay separate.
 - **It knows where you are.** The picker opens on the project in your front terminal (Terminal.app, iTerm2, Ghostty, or Herdr).
-- **Nothing gets mangled.** Agents pass commands through a quoted heredoc, so quotes, `$vars` and multi-line scripts arrive byte for byte.
+- **Preserve shell syntax.** A quoted heredoc keeps quotes, `$vars`, spaces and internal line breaks intact. The CLI strips newline characters at both ends.
 - **Review the whole command.** Expand a clip to read its complete script, note, directory, and originating agent before copying it.
 - **Know what happened.** Track queued, copied, inserted, succeeded, and failed commands. Copying is a handoff; completion is recorded separately.
 - **Keep the history.** Archive, restore, retry, or replace a clip without losing its history. `agent-clip stats` surfaces repeated requests and handoffs, plus recorded outcomes.
@@ -30,7 +30,7 @@ agent-clip gives every agent session one shared queue. Agents drop commands in. 
 | **Toast** | A card pops up top-right when an agent queues something and stays until you use it (drag it anywhere to move it out of the way). Click to copy (or open Preview first if flagged destructive): it briefly confirms in green with **✓ Done** / **✗ Failed** buttons and fades out cleanly without keeping focus, and brings the agent's terminal forward if jump-to-terminal is enabled. Use `< >` to step through a burst, **Preview** / **Copy + cd** / **Archive** inline, hover back on to hold, or hit ✕ to dismiss one (`⌥✕` dismisses all). |
 | **⌘⇧C** or click the menu bar icon | A persistent, movable, resizable window. Actively waited-on clips pin to the top with a live `⏳` badge; **⌘⇧C ↩** copies the top match. Stays open until you close it with the red macOS close button, `⌘W`, `esc`, or clicking the menu bar icon again. |
 | **⌃⌥C** | Copies the newest ready command for the current project. No UI. |
-| **`ac`** / **`^X^A`** in your terminal | Puts the newest ready command for this exact folder onto your prompt (zsh/bash/fish), ready to edit or run. `ac 12` loads #12; `ac -i` opens the TUI picker; `ac --group setup` loads the next unfinished step; `^X^A` inserts straight into your buffer without polluting history. |
+| **`ac`** / **`^X^A`** in your terminal | Load the newest ready command for the current folder. Use `ac 12` for a specific clip, `ac -i` for the picker, or `ac --group setup` for the next step. In Bash, plain `ac` puts the command in history for Up-arrow recall. |
 | **`agent-clip run`** | Interactively review, optionally edit (`e`), and execute a clip (or whole `--group`) inside a real PTY, automatically `cd`ing to its folder and recording exit status, duration, and opt-in scrubbed `--capture` output tail. |
 
 Inside the picker (each row shows its clip id, the `#12` agents tell you about):
@@ -52,7 +52,19 @@ Inside the picker (each row shows its clip id, the `#12` agents tell you about):
 
 The preview includes selectable command text, directory and worktree details, queued time, agent, note, status, and group. Its buttons mark a command **Done** or **Failed**, **Requeue** it, or archive it. Grouped commands show which earlier step is still unfinished. New clips preserve the selected clip while the picker is open.
 
-`ac` and `agent-clip pull` default to the exact current directory, so a request for another worktree or a subfolder is not loaded accidentally. Use `--cwd DIR` to select another folder, an explicit clip ID to select that clip, or `-p project` to search the entire project. Loading a command does not change your shell's directory.
+`ac` and `agent-clip pull` default to the exact current directory, so a request for another worktree or a subfolder is not loaded accidentally. Use `--cwd DIR` to select another folder, an explicit clip ID to select that clip, or `-p project` to search the entire project. Use `--cd` to include a directory change when the target differs from the shell’s actual directory. For example, `ac --cwd ../other --cd` loads a command for a sibling folder. The directory changes when you run the text. A failed `cd` stops the whole script, including later lines, pipelines and compound commands.
+
+| Shell | How the adapter works |
+| --- | --- |
+| zsh | Source `shell/agent-clip.zsh`. `ac` puts text on the next prompt. Control-X Control-A fills the current line. |
+| Bash | Source `shell/agent-clip.bash`. Plain `ac` adds a history entry. Press Up to review it. Control-X Control-A fills the buffer when Bash exposes `READLINE_LINE` and falls back to history otherwise. |
+| fish | Source `shell/agent-clip.fish` in `config.fish`. Control-X Control-A loads the command into the editor. Use scripts compatible with your shell. |
+
+### Running a command
+
+`agent-clip run` shows the command and working directory for confirmation. Enter runs it, `e` opens your editor and returns to review, `s` archives it, and `q` cancels. A missing target stops execution. Use `--no-cd` only when you intend to run in the current directory. `--yes` skips the confirmation prompt. In a group it covers only the outstanding revisions present when the run started.
+
+The runner checks the reviewed revision, directory and group before starting and again before recording the result. If a command changes mid-run, the old process can finish but its result cannot complete the replacement. The app copies the text you clicked immediately and checks the displayed revision before recording the handoff. If the store changed, it reports the conflict and refreshes the view.
 
 ### Jump to the agent's terminal
 
@@ -128,13 +140,23 @@ agent-clip wait 12 --timeout 30          # let an agent wait for the result
 agent-clip requeue 12                    # retry; retains copies and previous outcomes
 ```
 
-`wait` exits 0 for success, 1 for failure or an archived clip, and 124 when its timeout expires. The default timeout is 30 seconds. It releases the store for other writers while waiting. Copying a completed clip again leaves its outcome intact; requeue it to start another attempt.
+`wait` returns 0 for recorded success, 1 for failure, archive, unavailable text or a changed revision, and 124 for timeout. The default timeout is 30 seconds. It leaves the store unlocked while waiting. Copying a completed clip again preserves its outcome. Requeue starts a new revision, clears the current attempt details, and preserves the previous result in history.
+
+For automation, keep the permanent ID and revision together. If `pull --json` reports `"id": 2055` and `"revision": 3`, use `agent-clip wait @2055 --revision 3` or `agent-clip done @2055 --revision 3`. The shell and picker use the same pair with `--with-token`.
+
+### Expiry and retention
+
+- `add --ttl 5m` sets a deadline. After it passes, CLI, MCP and app views hide the command, notes and captured output, including prior revisions. The clip stays in the log. You can no longer copy, insert, run, mark done or retry it.
+- `add --ephemeral` redacts command text, notes and output on success or failure. Older command revisions are redacted when replaced. An ephemeral failure needs new text before retrying.
+- An expired or redacted unfinished step keeps its group paused. `replace` supplies fresh text. It clears an elapsed deadline and retains a future deadline and the ephemeral setting. `archive` deliberately skips the step.
+- Repeating a queued request with a shorter TTL or with `--ephemeral` tightens retention on the existing clip. A duplicate never extends a deadline.
+- **Treat the local store as persistent history.** Expiry controls visibility and handoff. It does not erase stored bytes on a timer or recall text from a pasteboard, shell history, or backups. Output capture is opt-in, bounded to a tail of about 8 KiB, and scrubbed on a best-effort basis. Keep sensitive material out of commands and notes.
 
 ### Optional zsh result tracking
 
 After sourcing `shell/agent-clip.zsh`, set `AGENT_CLIP_TRACK_RESULTS=1` in your shell or `.zshrc`. Then `ac` records the exit status when you execute the loaded command unchanged. It leaves command output in the terminal and never presses Enter for you.
 
-If you edit the command or execute something else next, tracking is abandoned; mark the result yourself. Clips loaded through other interfaces also need a manual result. Each load carries a revision token, so a result from an older command cannot complete a clip that was replaced or requeued in the meantime.
+By default an edit or a different command cancels tracking. Set `AGENT_CLIP_TRACK_EDITED=1` only if you want to attribute the next changed command to the loaded clip and mark the result as edited. Clips loaded through other interfaces also need a manual result. Each load carries a revision token, so a result from an older command cannot complete a clip that was replaced or requeued in the meantime.
 
 ### Restore or correct a clip
 
@@ -147,7 +169,7 @@ npm test -- --runInBand
 EOF
 ```
 
-Replacement keeps the same clip ID and group, records the previous command and note in history, and queues a new revision. Requeue also restores an archived clip. The picker offers undo for the last archive; `restore` can recover any archived clip by ID.
+Replacement keeps the same clip ID and group and queues a new revision. Ordinary clips retain the previous command and note in history, subject to the retention rules above. Requeue also restores an archived clip. The picker offers undo for the last archive; `restore` can recover any archived clip by ID.
 
 ## Ordered groups
 
@@ -164,16 +186,20 @@ Groups are scoped to the project and exact working directory, and ordered by cli
 
 ## Install
 
-Requires macOS 14+, the Xcode command line tools (`xcode-select --install`) and Rust (`brew install rust`).
+Use macOS 14 or later. Install the CLI, app, Herdr plugin and shell adapters from the **same release**. Older clients may disagree about group readiness or monthly IDs.
+
+The [v0.3.0 release](https://github.com/jmitchel3/agent-clip/releases/tag/v0.3.0) includes an Apple Silicon ZIP and SHA-256 checksum. The binaries are ad-hoc signed and have no Apple notarization. Keep the extracted directory for the optional plugin and shell adapters. Run its `install.sh` to install the prebuilt pair. If macOS blocks the download or you use an Intel Mac, build from source.
+
+Building from source requires the Xcode command line tools and Rust. The release was tested with Rust 1.92.
 
 ```bash
-git clone https://github.com/jmitchel3/agent-clip.git
+git clone --branch v0.3.0 https://github.com/jmitchel3/agent-clip.git
 cd agent-clip
 ./install.sh
 echo "source $PWD/shell/agent-clip.zsh" >> ~/.zshrc   # optional: the `ac` command
 ```
 
-`install.sh` builds `~/Applications/Agent Clip.app`, builds and installs `agent-clip` into `~/.local/bin`, and registers a LaunchAgent so the app starts at login. Re-run it after pulling changes.
+`install.sh` checks the versions, installs `~/Applications/Agent Clip.app` and `~/.local/bin/agent-clip`, and registers a LaunchAgent so the app starts at login. Make sure `~/.local/bin` is on your PATH. `agent-clip --version` prints the CLI version. `agent-clip doctor` checks the app version and reports mismatches. Reload your shell adapter and restart any long-running MCP server after upgrading.
 
 The first time the picker reads your Terminal tab, macOS asks to let Agent Clip control Terminal. Allow it, or project detection falls back to showing all projects.
 
@@ -216,13 +242,13 @@ agent-clip copy [12] [--cd]           # copy to the macOS clipboard (default: ne
 agent-clip pull [12] [--cd]           # print and mark inserted; defaults to this exact folder
 agent-clip pull --json                # command and identity for integrations
 agent-clip next --group setup [--cd]  # print and mark inserted: earliest unfinished step
-agent-clip run [12] [--group G] [--capture]
+agent-clip run [12] [--group G] [--capture] [--no-cd] [--yes]
                                      # review & run in a real PTY; records exit code, timing, scrubbed output
 agent-clip edit 12                    # edit a clip in $EDITOR and save as a new revision
 agent-clip pick [-p project]          # terminal picker; prints the chosen command
 agent-clip status 12 [--json]         # inspect current state
-agent-clip wait 12 [--timeout 30]     # event-driven kqueue wait + live UI waiting badge
-agent-clip done 12 [--exit-code 0] [-n NOTE]
+agent-clip wait 12 [--timeout 30] [--revision N]     # event-driven kqueue wait + live UI waiting badge
+agent-clip done 12 [--exit-code 0] [--revision N] [-n NOTE]
                                      # record success or a nonzero failure code
 agent-clip failed 12                 # record failure
 agent-clip requeue 12                 # retry without erasing history
@@ -239,11 +265,19 @@ agent-clip completions zsh|bash|fish  # print shell completion script
 
 ### MCP Server (`agent-clip mcp`)
 
-Point any MCP-compatible client (Claude Desktop/Code, Codex, Cursor, Antigravity, Zed) at `agent-clip mcp` over stdio to expose structured tools (`queue_command`, `wait_for_command`, `replace_command`, `get_command_status`, `list_pending`) with zero shell escaping or sandbox write exceptions.
+Configure your MCP client to start `agent-clip` with the argument `mcp` over stdio. The server uses the same store as the CLI.
+
+| Tool | Behavior |
+| --- | --- |
+| `queue_command` | Returns the permanent integer `id`, monthly reference, revision and command assessment. |
+| `get_command_status` | Reads the current status, history and any active waiter. |
+| `list_pending` | Filters to queued, available commands before applying `limit`. Check `ready` for blocked group steps. Archived queued rows require `include_archived` and are never ready. |
+| `wait_for_command` | Tracks one revision. Accepts an optional `revision` and `timeout_seconds`. Other requests can proceed during a wait, with up to 32 concurrent waits. Match replies by request ID. |
+| `replace_command` | Keeps the permanent ID, advances the revision and optionally checks the expected `revision`. |
 
 ## Find your next alias
 
-Every add and every copy is logged, so after a week you have real data on what agents keep asking you to run:
+`agent-clip stats` counts queued records and handoffs. It excludes ephemeral, expired, redacted and flagged sensitive commands from the program and shape rankings.
 
 ```
 $ agent-clip stats
@@ -260,20 +294,29 @@ Repeated command shapes (alias / script candidates):
 
 ## How it works
 
-- **Store:** `~/.agent-clip/clips.jsonl`, one JSON object per clip. Each clip keeps a permanent monotonic `id` plus a monthly `display_id` and `period` (`YYYY-MM`) that reset display numbers back to `#1` on the 1st of each month. Every clip also has a compact `YYMM-N` ref (e.g. `2612-55` for `#55` in Dec 2026), shown in `status`, `show --meta`, picker previews/tooltips, JSON outputs, and inline for older-month rows (e.g. `2611-55`). Bare numbers resolve to the newest matching display number; use `2611-55`, `2026-11#55`, or `@2055` to target an older clip unambiguously. The original fields (`id`, `ts`, `project`, `cwd`, `agent`, `note`, `cmd`, `copies`, `archived`) are joined by `display_id`, `period`, repository/worktree/branch context, optional `group`, `status`, `revision`, and `history`. Writers share an `flock`; `add` appends, other writes rewrite atomically, and lines that fail to parse are kept verbatim. Set `AGENT_CLIP_DIR` to move it.
-- **Existing history:** clips without `display_id`/`period` fall back to their stored `id` and timestamp month; clips without `status` are read as `copied` if they have copies, otherwise `queued`. Missing revision defaults to zero. No migration or history reset is needed.
-- **CLI:** `cli/`, a small Rust binary (about 3 ms per command). Project detection reads `.git` directly instead of spawning git.
-- **App:** `app/AgentClip.swift`, a single-file AppKit + SwiftUI menu bar app. Hotkeys use Carbon `RegisterEventHotKey`, so no Accessibility permission is needed. Front-tab detection asks Terminal for the tab's tty with one raw Apple Event (no AppleScript interpreter loaded), then reads the shell's working directory with `libproc`. The app watches the store with kqueue rather than polling, and only reparses it when it changes.
+The shared JSONL file lives at `~/.agent-clip/clips.jsonl`. Set `AGENT_CLIP_DIR` for a different store. The Rust CLI and Swift app serialize writers with the same `flock`. New commands append. Other writes use a synced temporary file and atomic rename. Rewrites retain unknown fields and nonempty malformed lines but trim surrounding whitespace and skip blank lines.
+
+Each row has a permanent `id`. Monthly `display_id` numbers start at 1 in the local calendar month. Bare `12` or `#12` selects the newest active display match, then the newest archived display match, then the permanent ID as a fallback. Use `2611-12` or `2026-11#12` for a particular month, or `@2055` for the permanent ID. Quote references containing `#` in a shell. Legacy rows use their IDs and timestamp months as defaults. A missing state means `copied` when there are handoffs and `queued` otherwise. Missing revisions start at zero.
+
+`cli/` reads Git metadata directly. `app/AgentClip.swift` uses AppKit and SwiftUI, Carbon hotkeys and raw Apple Events. File watches handle appends and replacements. Timers update expired commands and waiter badges. The terminal picker falls back to timed input checks on terminals that reject kqueue input registration.
+
+See the [benchmark results](bench/BASELINE.md) and [measurement method](bench/README.md) for latency by store size, record format and operation.
 
 ## Development checks
 
 ```bash
+cargo fmt --check --manifest-path cli/Cargo.toml
+cargo clippy --locked --manifest-path cli/Cargo.toml --all-targets -- -D warnings
 cargo test --locked --manifest-path cli/Cargo.toml
+python3 tests/test_terminal.py -v
 python3 app/tests/test_model.py
-zsh shell/tests.zsh
+python3 app/tests/test_interactions.py --functional-only
+zsh -f shell/tests.zsh
+/bin/bash --noprofile --norc shell/tests.bash
+fish --no-config shell/tests.fish
 ```
 
-These checks use isolated stores. The Swift harness exercises the production model and storage code without launching the menu bar app or touching the clipboard.
+The model and terminal tests use isolated stores. Both the CLI and Swift suite read [the same lifecycle fixtures](tests/lifecycle.json). The interaction driver requires a GUI login and uses its own named pasteboard. Omit `--functional-only` to enforce the strict 2 ms maximum. See [the macOS workflow](.github/workflows/macos.yml) for clean builds and installation tests.
 
 ## Uninstall
 
