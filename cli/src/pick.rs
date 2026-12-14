@@ -6,7 +6,7 @@
 
 use super::{
     current_period, detect_project, die, file_stamp, format_clip_label, format_label_with_short, format_short_id,
-    herdr, parse, paths, period_yymm, py_strip, safety, try_lock, visible, waiters, watch, ClipRef, Store, PROJECT,
+    herdr, parse, paths, period_yymm, py_strip, safety, try_lock, visible, waiters, watch, ClipRef, ReviewKey, Store, PROJECT,
 };
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -64,8 +64,10 @@ impl Term {
     fn read_ready(&mut self) -> Vec<u8> {
         let mut buf = [0u8; 512];
         match self.tty.read(&mut buf) {
+            Ok(0) => vec![3],
             Ok(n) => buf[..n].to_vec(),
-            Err(_) => Vec::new(),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => Vec::new(),
+            Err(_) => vec![3],
         }
     }
 
@@ -80,18 +82,11 @@ impl Term {
 
     /// Bytes typed within `timeout`, or none.
     fn read(&mut self, timeout: Duration) -> Vec<u8> {
-        let mut pfd = libc::pollfd {
-            fd: self.tty.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        if unsafe { libc::poll(&mut pfd, 1, timeout.as_millis() as libc::c_int) } <= 0 {
-            return Vec::new();
-        }
-        let mut buf = [0u8; 512];
-        match self.tty.read(&mut buf) {
-            Ok(n) => buf[..n].to_vec(),
-            Err(_) => Vec::new(),
+        match watch::readable([self.tty.as_raw_fd()], timeout) {
+            Ok([true]) => self.read_ready(),
+            Ok([false]) => Vec::new(),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => Vec::new(),
+            Err(_) => vec![3], // Leave raw mode on a permanent input error.
         }
     }
 }
@@ -186,6 +181,8 @@ fn parse_keys(b: &[u8]) -> Vec<Key> {
 
 struct Row {
     id: i64,
+    key: ReviewKey,
+    unavailable: bool,
     display_id: i64,
     period: Option<String>,
     ts: f64,
@@ -266,6 +263,7 @@ struct Picker {
     pending_by_project: HashMap<String, usize>,
     pending_total: usize,
     preview_cache: Option<(i64, usize, Vec<String>)>,
+    next_deadline: Option<f64>,
 }
 
 impl Picker {
@@ -279,6 +277,11 @@ impl Picker {
         let blockers = super::GroupBlockers::new(s);
         self.current_period = current_period();
         self.preview_cache = None;
+        let now = super::now();
+        self.next_deadline = s.clips().filter_map(|(_, c)| c.expires_at)
+            .chain(active_waiters.values().map(|w| w.deadline_at))
+            .filter(|t| *t > now)
+            .min_by(f64::total_cmp);
         self.pending_by_project.clear();
         self.pending_total = 0;
         self.rows = visible(s, self.show_archived, None)
@@ -318,6 +321,8 @@ impl Picker {
                 }
                 Row {
                     id: c.id(),
+                    key: c.review_key(),
+                    unavailable: c.available_command().is_err(),
                     display_id: c.display_id(),
                     period,
                     ts: c.ts(),
@@ -584,7 +589,11 @@ fn preview_lines(r: &Row, width: usize) -> Vec<String> {
         r.project,
         ref_line,
         r.state,
-        if r.ready {
+        if r.unavailable {
+            " (expired or redacted)"
+        } else if r.archived {
+            " (archived)"
+        } else if r.ready {
             ""
         } else {
             " (waiting for an earlier group step)"
@@ -828,34 +837,24 @@ fn draw(t: &mut Term, p: &mut Picker, hints: &str, status: Option<&str>) {
 /// a replacement from being marked delivered with an older version of its command.
 fn deliver_in_store(
     s: &mut Store,
-    id: i64,
+    key: ReviewKey,
     kind: &str,
     send: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<(), String> {
-    let i = s
-        .find_canonical(id)
-        .ok_or_else(|| format!("clip @{id} no longer exists"))?;
-    let c = s.clip(i);
-    let label = c.label(&current_period());
-    if c.archived() {
-        return Err(format!("clip {label} was archived; restore it first"));
-    }
-    if !super::group_ready(s, c) {
-        return Err(format!("clip {label} is waiting for an earlier group step"));
-    }
-    send(c.cmd())?;
+    let i = s.reviewed_index(key)?;
+    send(super::ready_command(s, i)?)?;
     s.record_delivery(i, kind);
     Ok(())
 }
 
-fn deliver(id: i64, kind: &str, send: impl FnOnce(&str) -> Result<(), String>) -> Result<(), String> {
+fn deliver(key: ReviewKey, kind: &str, send: impl FnOnce(&str) -> Result<(), String>) -> Result<(), String> {
     {
         let p = paths();
         let _lock = try_lock(&p)?;
-        let mut s = Store::load_active_and_canonical_id(&p, id);
-        deliver_in_store(&mut s, id, kind, send)?;
+        let mut s = Store::try_load_active_and_canonical_id(&p, key.id)?;
+        deliver_in_store(&mut s, key, kind, send)?;
         s.try_save(&p)
-            .map_err(|e| format!("delivered @{id}, but could not record it: {e}"))?;
+            .map_err(|e| format!("delivered @{}, but could not record it: {e}", key.id))?;
     }
     herdr::trigger_sync_async();
     Ok(())
@@ -876,14 +875,17 @@ fn copy_to_clipboard(text: &str) -> Result<(), String> {
     }
 }
 
-fn update_clip(id: i64, action: &str) -> Result<(), String> {
+fn update_clip(key: ReviewKey, action: &str) -> Result<(), String> {
     let changed = {
         let p = paths();
         let _lock = try_lock(&p)?;
-        let mut s = Store::load_for_canonical_id(&p, id);
-        let i = s
-            .find_canonical(id)
-            .ok_or_else(|| format!("clip @{id} no longer exists"))?;
+        let mut s = Store::try_load_active_and_canonical_id(&p, key.id)?;
+        let i = s.reviewed_index(key)?;
+        match action {
+            "done" | "failed" => { super::ready_command(&s, i)?; }
+            "requeue" => { s.clip(i).available_command()?; }
+            _ => {}
+        }
         let changed = match action {
             "archive" => super::workflow::archive_clip(&mut s, i),
             "restore" => super::workflow::restore_clip(&mut s, i),
@@ -954,6 +956,9 @@ pub fn cmd_pick(args: &[String]) {
     });
 
     let p = paths();
+    let waiters_dir = waiters::waiters_dir(&p.dir);
+    let stamp = || (file_stamp(&p.store), file_stamp(&waiters_dir));
+    let mut seen = stamp();
     let s = Store::load_active(&p);
     let active_waiters = waiters::active_waiters(&p.dir);
     let mut pk = Picker {
@@ -972,20 +977,30 @@ pub fn cmd_pick(args: &[String]) {
     let hints = format!("{enter}  ^p preview  ^x archive  ^a archived  ^z undo  ^y copy  tab project  {close}");
 
     let mut term = Term::open();
-    let mut watcher = watch::StoreWatch::new(&p.dir, &p.store).ok();
-    if let Some(w) = watcher.as_ref() {
-        let _ = w.add_read_fd(term.tty.as_raw_fd());
+    // Some macOS PTYs reject EVFILT_READ on /dev/tty. If either registration
+    // fails, poll the terminal and both stamps instead of waiting on a partial set.
+    let mut watcher = watch::StoreWatch::new(&p.dir, &p.store).and_then(|mut w| {
+        w.add_read_fd(term.tty.as_raw_fd())?;
+        w.watch_waiters(&waiters_dir)?;
         let _ = w.add_sigwinch();
-    }
-    let mut seen = file_stamp(&p.store);
+        Ok(w)
+    }).ok();
     let mut size = term.size();
     let mut status: Option<(String, Instant)> = None;
-    let mut chosen: Option<i64> = None;
+    let mut chosen: Option<ReviewKey> = None;
     let mut delivered = false;
-    let mut last_archived: Option<(i64, String)> = None;
+    let mut last_archived: Option<(ReviewKey, String)> = None;
     let mut dirty = true;
 
     'run: loop {
+        // Reload before drawing, never between drawing and acting on a key.
+        let current = stamp();
+        if current != seen || pk.next_deadline.is_some_and(|t| super::now() >= t) {
+            seen = current;
+            pk.next_deadline = None;
+            reload_picker(&p, &mut pk, &mut status);
+            dirty = true;
+        }
         if status
             .as_ref()
             .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(3))
@@ -1000,51 +1015,32 @@ pub fn cmd_pick(args: &[String]) {
         let status_wait = status
             .as_ref()
             .map(|(_, at)| Duration::from_secs(3).saturating_sub(at.elapsed()));
+        let wait = status_wait.into_iter()
+            .chain(pk.next_deadline.and_then(|t| Duration::try_from_secs_f64((t - super::now()).max(0.0)).ok()))
+            .min();
         let bytes = if let Some(w) = watcher.as_mut() {
-            match w.wait(status_wait) {
-                Ok(ev) => {
-                    if ev.resized && term.size() != size {
-                        size = term.size();
-                        dirty = true;
-                    }
-                    if ev.store {
-                        let m = file_stamp(&p.store);
-                        if m != seen {
-                            seen = m;
-                            reload_picker(&p, &mut pk, &mut status);
-                            dirty = true;
-                        }
-                    }
-                    if ev.tty {
-                        term.read_ready()
-                    } else {
-                        Vec::new()
-                    }
+            match w.wait(wait) {
+                Ok(ev) if ev.tty => term.read_ready(),
+                Ok(_) => Vec::new(),
+                Err(_) => {
+                    watcher = None;
+                    Vec::new()
                 }
-                Err(_) => term.read(Duration::from_millis(400)),
             }
         } else {
-            let b = term.read(status_wait.map_or(Duration::from_millis(400), |d| d.min(Duration::from_millis(400))));
-            if b.is_empty() {
-                let m = file_stamp(&p.store);
-                if m != seen {
-                    seen = m;
-                    reload_picker(&p, &mut pk, &mut status);
-                    dirty = true;
-                }
-                if term.size() != size {
-                    size = term.size();
-                    dirty = true;
-                }
-            }
-            b
+            let tick = Duration::from_millis(400);
+            term.read(wait.unwrap_or(tick).min(tick))
         };
+        if term.size() != size {
+            size = term.size();
+            dirty = true;
+        }
         if bytes.is_empty() {
             continue;
         }
         dirty = true;
         for key in parse_keys(&bytes) {
-            let sel = pk.selected().map(|r| (r.id, r.archived, r.label(&pk.current_period)));
+            let sel = pk.selected().map(|r| (r.key, r.archived, r.label(&pk.current_period)));
             match key {
                 Key::Ctrl(b'c') => break 'run,
                 Key::Ctrl(b'a') => {
@@ -1114,14 +1110,14 @@ pub fn cmd_pick(args: &[String]) {
                     pk.refilter();
                 }
                 Key::AltEnter | Key::Ctrl(b'x') => {
-                    if let Some((id, is_archived, label)) = sel {
+                    if let Some((review, is_archived, label)) = sel {
                         if is_archived {
-                            let result = update_clip(id, "restore");
+                            let result = update_clip(review, "restore");
                             status = Some((result.map_or_else(|e| e, |_| format!("restored {label}")), Instant::now()));
                         } else {
-                            let result = update_clip(id, "archive");
+                            let result = update_clip(review, "archive");
                             if result.is_ok() {
-                                last_archived = Some((id, label.clone()));
+                                last_archived = Some((review, label.clone()));
                                 pk.preview = false;
                             }
                             status = Some((
@@ -1134,23 +1130,23 @@ pub fn cmd_pick(args: &[String]) {
                 Key::Ctrl(b'z') => {
                     let target = last_archived
                         .clone()
-                        .or_else(|| sel.and_then(|(id, arch, label)| arch.then_some((id, label))));
-                    if let Some((id, label)) = target {
-                        let result = update_clip(id, "restore");
-                        if result.is_ok() && last_archived.as_ref().is_some_and(|(lid, _)| *lid == id) {
+                        .or_else(|| sel.and_then(|(review, arch, label)| arch.then_some((review, label))));
+                    if let Some((review, label)) = target {
+                        let result = update_clip(review, "restore");
+                        if result.is_ok() && last_archived.as_ref().is_some_and(|(lid, _)| *lid == review) {
                             last_archived = None;
                         }
                         status = Some((result.map_or_else(|e| e, |_| format!("restored {label}")), Instant::now()));
                     }
                 }
                 Key::Ctrl(key @ (b'd' | b'f' | b'r')) => {
-                    if let Some((id, _, label)) = sel {
+                    if let Some((review, _, label)) = sel {
                         let action = match key {
                             b'd' => "done",
                             b'f' => "failed",
                             _ => "requeue",
                         };
-                        let result = update_clip(id, action);
+                        let result = update_clip(review, action);
                         status = Some((
                             result.map_or_else(|e| e, |_| format!("{label}: {action}")),
                             Instant::now(),
@@ -1158,11 +1154,9 @@ pub fn cmd_pick(args: &[String]) {
                     }
                 }
                 Key::Ctrl(b'o') => {
-                    if let Some((id, _, label)) = sel {
-                        let res = Store::try_load_for_canonical_id(&p, id).and_then(|st| {
-                            let i = st
-                                .find_canonical(id)
-                                .ok_or_else(|| format!("clip {label} no longer exists"))?;
+                    if let Some((review, _, label)) = sel {
+                        let res = Store::try_load_for_canonical_id(&p, review.id).and_then(|st| {
+                            let i = st.reviewed_index(review)?;
                             herdr::focus_any(&st.value(i))
                         });
                         status = Some((
@@ -1172,8 +1166,8 @@ pub fn cmd_pick(args: &[String]) {
                     }
                 }
                 Key::Ctrl(b'y') => {
-                    if let Some((id, _, label)) = sel {
-                        match deliver(id, "copied", copy_to_clipboard) {
+                    if let Some((review, _, label)) = sel {
+                        match deliver(review, "copied", copy_to_clipboard) {
                             Ok(()) => {
                                 delivered = true;
                                 if !keep {
@@ -1186,13 +1180,13 @@ pub fn cmd_pick(args: &[String]) {
                     }
                 }
                 Key::Enter => {
-                    let Some((id, _, label)) = sel else { continue };
+                    let Some((review, _, label)) = sel else { continue };
                     match &to_pane {
                         None => {
-                            chosen = Some(id);
+                            chosen = Some(review);
                             break 'run;
                         }
-                        Some(pane) => match deliver(id, "inserted", |text| herdr::send(pane, text)) {
+                        Some(pane) => match deliver(review, "inserted", |text| herdr::send(pane, text)) {
                             Ok(()) if keep => status = Some((format!("inserted {label} into {pane}"), Instant::now())),
                             Ok(()) => break 'run,
                             Err(e) => status = Some((e, Instant::now())),
@@ -1202,26 +1196,13 @@ pub fn cmd_pick(args: &[String]) {
                 _ => {}
             }
         }
-        // Our own writes (copy, archive) change the store; pick them up now, not on the next tick.
-        let m = file_stamp(&p.store);
-        if m != seen {
-            seen = m;
-            reload_picker(&p, &mut pk, &mut status);
-        }
     }
     drop(term);
     match chosen {
-        Some(id) => {
-            // Leave raw mode before touching stdout; a broken pipe must not consume the clip.
-            let rev = if with_token {
-                Store::try_load_for_canonical_id(&p, id)
-                    .ok()
-                    .and_then(|st| st.find_canonical(id).map(|i| st.clip(i).revision()))
-                    .unwrap_or(0)
-            } else {
-                0
-            };
-            if let Err(e) = deliver(id, "inserted", |text| {
+        Some(review) => {
+            // The locked delivery checks this exact token before writing stdout.
+            if let Err(e) = deliver(review, "inserted", |text| {
+                let ReviewKey { id, revision: rev } = review;
                 let mut out = io::stdout().lock();
                 let payload = if with_token {
                     format!("{id}:{rev}\n{text}\n")
@@ -1359,10 +1340,10 @@ mod tests {
     fn failed_delivery_keeps_pending_state_and_history() {
         let mut s = store(&[json!({"id": 1, "cmd": "echo ready", "copies": [], "status": "queued"})]);
         let before = s.value(0);
-        let result = deliver_in_store(&mut s, 1, "inserted", |_| Err("pane closed".into()));
+        let result = deliver_in_store(&mut s, ReviewKey { id: 1, revision: 0 }, "inserted", |_| Err("pane closed".into()));
         assert_eq!(result, Err("pane closed".into()));
         assert_eq!(s.value(0), before);
-        deliver_in_store(&mut s, 1, "inserted", |cmd| {
+        deliver_in_store(&mut s, ReviewKey { id: 1, revision: 0 }, "inserted", |cmd| {
             assert_eq!(cmd, "echo ready");
             Ok(())
         })
@@ -1372,20 +1353,33 @@ mod tests {
     }
 
     #[test]
+    fn replacement_cannot_be_delivered_under_the_original_token() {
+        let mut s = store(&[json!({"id": 7, "cmd": "original", "revision": 4})]);
+        let mut picker = Picker::default();
+        picker.load(&s);
+        let key = picker.rows[0].key;
+        super::super::workflow::replace_clip(&mut s, 0, "replacement", None);
+        let result = deliver_in_store(&mut s, key, "inserted", |_| panic!("stale selection was delivered"));
+        assert!(result.unwrap_err().contains("changed"));
+        assert_eq!(s.clip(0).copies(), 0);
+        assert_eq!(s.clip(0).revision(), 5);
+    }
+
+    #[test]
     fn delivery_rechecks_group_order_and_archive() {
         let mut s = store(&[
             json!({"id": 1, "cmd": "first", "project": "demo", "cwd": "/tmp", "group": "setup"}),
             json!({"id": 2, "cmd": "second", "project": "demo", "cwd": "/tmp", "group": "setup"}),
         ]);
-        assert!(deliver_in_store(&mut s, 2, "copied", |_| panic!("must not deliver blocked step")).is_err());
+        assert!(deliver_in_store(&mut s, ReviewKey { id: 2, revision: 0 }, "copied", |_| panic!("must not deliver blocked step")).is_err());
         s.modify(0, |o| {
             o.insert("status".into(), json!("succeeded"));
         });
-        deliver_in_store(&mut s, 2, "copied", |_| Ok(())).unwrap();
+        deliver_in_store(&mut s, ReviewKey { id: 2, revision: 0 }, "copied", |_| Ok(())).unwrap();
         s.modify(1, |o| {
             o.insert("archived".into(), json!(true));
         });
-        assert!(deliver_in_store(&mut s, 2, "copied", |_| panic!("must not deliver archived clip")).is_err());
+        assert!(deliver_in_store(&mut s, ReviewKey { id: 2, revision: 0 }, "copied", |_| panic!("must not deliver archived clip")).is_err());
     }
 
     #[test]

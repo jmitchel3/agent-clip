@@ -7,11 +7,12 @@
 
 use super::{
     current_period, detect_project, die, directory_identity, emit, herdr, lock, parse, paths, py_strip, require_ready,
-    safety, same_directory, visible, workflow, GroupBlockers, Store, PROJECT,
+    safety, same_directory, visible, workflow, Clip, GroupBlockers, Store, PROJECT,
 };
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Read, Write};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
@@ -26,6 +27,21 @@ extern "C" fn handle_winch(_: libc::c_int) {
 
 const MAX_CAPTURE_BYTES: usize = 8192;
 
+// Run under the writer lock, after returning from the terminal/editor. Also compare
+// fields that older clients can change without advancing the revision.
+fn reviewed(s: &Store, expected: &Clip) -> usize {
+    let i = s.reviewed_index(expected.review_key()).unwrap_or_else(|e| die(&e));
+    let c = s.clip(i);
+    if c.cmd != expected.cmd || c.cwd() != expected.cwd() || c.project() != expected.project()
+        || c.group() != expected.group() || c.note() != expected.note() || c.archived() != expected.archived()
+        || c.state() != expected.state()
+    {
+        die("clip changed since review; review the new command first");
+    }
+    c.available_command().unwrap_or_else(|e| die(e));
+    i
+}
+
 pub fn cmd_edit(args: &[String]) {
     let a = parse(args, &[("n", "note", true)], false);
     a.max_pos(1);
@@ -33,13 +49,13 @@ pub fn cmd_edit(args: &[String]) {
         super::usage_error("a clip ID is required")
     };
     let p = paths();
-    let (canonical_id, display_label, original) = {
+    let expected = {
         let s = Store::load_for_ids(&p, &[id]);
-        let c = s.clip(s.find(id));
-        let cur_period = current_period();
-        (c.id(), c.label(&cur_period), c.cmd().to_string())
+        s.clip(s.find(id)).clone()
     };
-    let Some(updated) = open_in_editor(&original) else {
+    let display_label = expected.label(&current_period());
+    let original = expected.available_command().unwrap_or_else(|e| die(e));
+    let Some(updated) = open_in_editor(original) else {
         die("editor cancelled or failed");
     };
     let trimmed = updated.trim_matches('\n');
@@ -51,10 +67,8 @@ pub fn cmd_edit(args: &[String]) {
         return;
     }
     let _lock = lock(&p);
-    let mut s = Store::load_for_canonical_id(&p, canonical_id);
-    let i = s
-        .find_canonical(canonical_id)
-        .unwrap_or_else(|| die(&format!("no clip with id {id}")));
+    let mut s = Store::load_for_canonical_id(&p, expected.id());
+    let i = reviewed(&s, &expected);
     workflow::replace_clip(&mut s, i, trimmed, a.val("note"));
     s.save(&p);
     emit(&format!("replaced {display_label}\n"));
@@ -97,7 +111,8 @@ pub fn cmd_run(args: &[String]) {
     let group_mode = a.val("group").is_some() && a.pos.is_empty();
     let explicit_note = a.val("note").map(String::from);
 
-    loop {
+    let mut stepped = false;
+    'steps: loop {
         let p = paths();
         let selected = {
             let s = match a.pos.first() {
@@ -117,15 +132,15 @@ pub fn cmd_run(args: &[String]) {
                         .map_or_else(|| detect_project(Path::new(&caller_cwd)), String::from);
                     let local = a.val("cwd").is_some() || a.val("project").is_none();
                     let blockers = GroupBlockers::new(&s);
-                    let shown: Vec<_> = visible(&s, false, Some(&project))
+                    let matching: Vec<_> = visible(&s, false, Some(&project))
                         .into_iter()
                         .filter(|(_, c)| {
                             (!local || c.cwd().is_empty() || same_directory(c.cwd(), &caller_cwd))
                                 && a.val("group").is_none_or(|g| c.group() == Some(g))
-                                && blockers.is_ready(c)
                         })
                         .collect();
-                    let pick = if let Some(_) = a.val("group") {
+                    let shown: Vec<_> = matching.iter().copied().filter(|(_,c)| blockers.is_ready(c)).collect();
+                    let pick = if group_mode {
                         shown
                             .iter()
                             .filter(|(_, c)| c.state() != "succeeded")
@@ -141,6 +156,12 @@ pub fn cmd_run(args: &[String]) {
                     match pick {
                         Some(i) => i,
                         None if group_mode => {
+                            if matching.is_empty() && !stepped {
+                                die("no active group with that name in this project and directory");
+                            }
+                            if matching.iter().any(|(_, c)| c.state() != "succeeded") {
+                                die("group has an unavailable step; replace it or archive it to continue");
+                            }
                             emit("group complete.\n");
                             return;
                         }
@@ -149,69 +170,53 @@ pub fn cmd_run(args: &[String]) {
                 }
             };
             require_ready(&s, idx);
-            let c = s.clip(idx);
-            (
-                c.id(),
-                c.label_with_short(),
-                c.revision(),
-                c.project().to_string(),
-                c.cwd().to_string(),
-                c.agent().to_string(),
-                c.note().to_string(),
-                c.cmd().to_string(),
-                c.group().map(String::from),
-            )
+            s.clip(idx).clone()
         };
 
-        let (id, display_label, mut revision, project, clip_cwd, agent, note, mut cmd, group) = selected;
-        let report = safety::analyze(&cmd);
-
+        let mut expected = selected;
+        let id = expected.id();
+        let display_label = expected.label_with_short();
         let mut edited = false;
-        if !a.flag("yes") {
-            match confirm_on_tty(
-                &display_label,
-                &project,
-                &clip_cwd,
-                &agent,
-                &note,
-                &cmd,
-                group.as_deref(),
-                &report,
-            ) {
-                Confirm::Run => {}
+        while !a.flag("yes") {
+            let cmd = expected.available_command().unwrap_or_else(|e| die(e));
+            match confirm_on_tty(&expected, cmd, no_cd) {
+                Confirm::Run => break,
                 Confirm::Edit => {
-                    if let Some(new_cmd) = open_in_editor(&cmd) {
-                        let trimmed = new_cmd.trim_matches('\n');
-                        if !py_strip(trimmed).is_empty() && trimmed != cmd {
-                            cmd = trimmed.to_string();
-                            edited = true;
-                            let _lock = lock(&p);
-                            let mut s = Store::load_for_canonical_id(&p, id);
-                            let i = s
-                                .find_canonical(id)
-                                .unwrap_or_else(|| die(&format!("no clip with id @{id}")));
-                            workflow::replace_clip(&mut s, i, &cmd, None);
-                            revision = s.clip(i).revision();
-                            s.save(&p);
-                        }
-                    } else {
+                    let Some(new_cmd) = open_in_editor(cmd) else {
                         emit("cancelled.\n");
                         return;
+                    };
+                    let trimmed = new_cmd.trim_matches('\n');
+                    if py_strip(trimmed).is_empty() {
+                        die("empty command; clip unchanged");
                     }
+                    if trimmed != cmd {
+                        let _lock = lock(&p);
+                        let mut s = Store::load_active_and_canonical_id(&p, id);
+                        let i = reviewed(&s, &expected);
+                        require_ready(&s, i);
+                        workflow::replace_clip(&mut s, i, trimmed, None);
+                        s.save(&p);
+                        expected = s.clip(i).clone();
+                        edited = true;
+                    }
+                    // Editing never grants consent to run the result.
                 }
                 Confirm::Skip => {
-                    let _lock = lock(&p);
-                    let mut s = Store::load_for_canonical_id(&p, id);
-                    let i = s
-                        .find_canonical(id)
-                        .unwrap_or_else(|| die(&format!("no clip with id @{id}")));
-                    if workflow::archive_clip(&mut s, i) {
-                        s.save(&p);
+                    {
+                        let _lock = lock(&p);
+                        let mut s = Store::load_active_and_canonical_id(&p, id);
+                        let i = reviewed(&s, &expected);
+                        require_ready(&s, i);
+                        if workflow::archive_clip(&mut s, i) {
+                            s.save(&p);
+                        }
                     }
                     herdr::trigger_sync_async();
                     emit(&format!("skipped (archived) {display_label}\n"));
                     if group_mode {
-                        continue;
+                        stepped = true;
+                        continue 'steps;
                     }
                     return;
                 }
@@ -222,23 +227,23 @@ pub fn cmd_run(args: &[String]) {
             }
         }
 
-        // Record insertion right before execution.
-        {
+        let run_dir = (!no_cd && !expected.cwd().is_empty()).then(|| PathBuf::from(expected.cwd()));
+        let cmd = {
             let _lock = lock(&p);
-            let mut s = Store::load_for_canonical_id(&p, id);
-            let i = s
-                .find_canonical(id)
-                .unwrap_or_else(|| die(&format!("no clip with id @{id}")));
+            let mut s = Store::load_active_and_canonical_id(&p, id);
+            let i = reviewed(&s, &expected);
+            let cmd = require_ready(&s, i).to_owned();
+            if let Some(dir) = &run_dir {
+                if !dir.is_dir() {
+                    die(&format!("target directory unavailable: {} (use --no-cd to run here explicitly)", dir.display()));
+                }
+            }
             s.record_delivery(i, "inserted");
             s.save(&p);
-        }
-        herdr::trigger_sync_async();
-
-        let run_dir = if !no_cd && !clip_cwd.is_empty() && Path::new(&clip_cwd).is_dir() {
-            Some(PathBuf::from(&clip_cwd))
-        } else {
-            None
+            expected = s.clip(i).clone();
+            cmd
         };
+        herdr::trigger_sync_async();
 
         let started = Instant::now();
         let (code, captured) = run_in_pty(&cmd, run_dir.as_deref(), capture);
@@ -254,22 +259,20 @@ pub fn cmd_run(args: &[String]) {
 
         {
             let _lock = lock(&p);
-            let mut s = Store::load_for_canonical_id(&p, id);
-            let i = s
-                .find_canonical(id)
-                .unwrap_or_else(|| die(&format!("no clip with id @{id}")));
-            if s.clip(i).revision() == revision {
-                let opts = workflow::OutcomeDetails {
-                    duration_ms: Some(duration_ms),
-                    output_tail,
-                    user_note: explicit_note.clone(),
-                    edited,
-                };
-                if workflow::set_outcome_with_details(&mut s, i, code as i64, opts) {
-                    s.save(&p);
-                }
+            let mut s = Store::load_active_and_canonical_id(&p, id);
+            let i = reviewed(&s, &expected);
+            require_ready(&s, i);
+            let opts = workflow::OutcomeDetails {
+                duration_ms: Some(duration_ms),
+                output_tail,
+                user_note: explicit_note.clone(),
+                edited,
+            };
+            if workflow::set_outcome_with_details(&mut s, i, code as i64, opts) {
+                s.save(&p);
             }
         }
+        stepped = true;
         herdr::trigger_sync_async();
 
         let status_label = if code == 0 { "succeeded" } else { "failed" };
@@ -294,16 +297,14 @@ enum Confirm {
     Quit,
 }
 
-fn confirm_on_tty(
-    display_label: &str,
-    project: &str,
-    cwd: &str,
-    agent: &str,
-    note: &str,
-    cmd: &str,
-    group: Option<&str>,
-    report: &safety::SafetyReport,
-) -> Confirm {
+fn confirm_on_tty(clip: &Clip, cmd: &str, no_cd: bool) -> Confirm {
+    let display_label = clip.label_with_short();
+    let project = clip.project();
+    let agent = clip.agent();
+    let note = clip.note();
+    let group = clip.group();
+    let cwd = if no_cd { "(current directory, --no-cd)" } else { clip.cwd() };
+    let report = safety::analyze(cmd);
     let mut tty = OpenOptions::new()
         .read(true)
         .write(true)
@@ -375,7 +376,9 @@ fn confirm_on_tty(
         }
     } else {
         let mut line = String::new();
-        let _ = io::BufReader::new(&tty).read_line(&mut line);
+        if io::BufReader::new(&tty).read_line(&mut line).unwrap_or(0) == 0 {
+            return Confirm::Quit;
+        }
         match line.trim().to_ascii_lowercase().as_str() {
             "" | "y" | "yes" => Confirm::Run,
             "e" | "edit" => Confirm::Edit,
@@ -413,7 +416,7 @@ fn run_in_pty(cmd: &str, cwd: Option<&Path>, capture: bool) -> (i32, String) {
             combined.push_str(&String::from_utf8_lossy(&out.stderr));
             if combined.len() > MAX_CAPTURE_BYTES {
                 let cut = combined.len() - MAX_CAPTURE_BYTES;
-                combined = combined.chars().skip(cut).collect();
+                combined.drain(..combined.ceil_char_boundary(cut));
             }
             return (out.status.code().unwrap_or(1), combined);
         }
@@ -426,6 +429,10 @@ fn run_in_pty(cmd: &str, cwd: Option<&Path>, capture: bool) -> (i32, String) {
     let mut orig_termios: libc::termios = unsafe { std::mem::zeroed() };
     let saved_termios = unsafe { libc::tcgetattr(tfd, &mut orig_termios) == 0 };
 
+    let c_shell = CString::new(shell).unwrap_or_else(|_| die("invalid shell"));
+    let c_flag = CString::new("-c").unwrap();
+    let c_cmd = CString::new(cmd).unwrap_or_else(|_| die("invalid command"));
+    let c_dir = cwd.map(|dir| CString::new(dir.as_os_str().as_bytes()).unwrap_or_else(|_| die("invalid directory")));
     let mut master: RawFd = -1;
     let pid = unsafe {
         libc::forkpty(
@@ -439,12 +446,15 @@ fn run_in_pty(cmd: &str, cwd: Option<&Path>, capture: bool) -> (i32, String) {
         die(&format!("forkpty failed: {}", io::Error::last_os_error()));
     }
     if pid == 0 {
-        if let Some(dir) = cwd {
-            let _ = std::env::set_current_dir(dir);
+        // The directory may disappear between confirmation and fork. Never fall
+        // through to the caller's working directory. Only use async-signal-safe calls.
+        if c_dir.as_ref().is_some_and(|dir| unsafe { libc::chdir(dir.as_ptr()) } != 0) {
+            let message = b"agent-clip: cannot enter target directory\n";
+            unsafe {
+                libc::write(libc::STDERR_FILENO, message.as_ptr().cast(), message.len());
+                libc::_exit(126);
+            }
         }
-        let c_shell = CString::new(shell).unwrap_or_else(|_| CString::new("/bin/sh").unwrap());
-        let c_flag = CString::new("-c").unwrap();
-        let c_cmd = CString::new(cmd).unwrap_or_else(|_| CString::new("").unwrap());
         let argv = [c_shell.as_ptr(), c_flag.as_ptr(), c_cmd.as_ptr(), std::ptr::null()];
         unsafe {
             libc::execv(c_shell.as_ptr(), argv.as_ptr());
@@ -471,26 +481,12 @@ fn run_in_pty(cmd: &str, cwd: Option<&Path>, capture: bool) -> (i32, String) {
                 unsafe { libc::ioctl(master, libc::TIOCSWINSZ, &nws) };
             }
         }
-        let mut pfds = [
-            libc::pollfd {
-                fd: master,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: tfd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
-        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 100) };
-        if rc < 0 {
-            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            break;
-        }
-        if pfds[0].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+        let [output_ready, input_ready] = match super::watch::readable([master, tfd], std::time::Duration::from_millis(100)) {
+            Ok(ready) => ready,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        };
+        if output_ready {
             let n = unsafe { libc::read(master, buf.as_mut_ptr().cast(), buf.len()) };
             if n <= 0 {
                 break;
@@ -505,7 +501,7 @@ fn run_in_pty(cmd: &str, cwd: Option<&Path>, capture: bool) -> (i32, String) {
                 }
             }
         }
-        if pfds[1].revents & libc::POLLIN != 0 {
+        if input_ready {
             let n = unsafe { libc::read(tfd, buf.as_mut_ptr().cast(), buf.len()) };
             if n > 0 {
                 let _ = unsafe { libc::write(master, buf.as_ptr().cast(), n as usize) };
@@ -522,7 +518,12 @@ fn run_in_pty(cmd: &str, cwd: Option<&Path>, capture: bool) -> (i32, String) {
     }
 
     let mut status: libc::c_int = 0;
-    unsafe { libc::waitpid(pid, &mut status, 0) };
+    while unsafe { libc::waitpid(pid, &mut status, 0) } < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            die(&format!("cannot collect command status: {error}"));
+        }
+    }
     let code = if libc::WIFEXITED(status) {
         libc::WEXITSTATUS(status)
     } else if libc::WIFSIGNALED(status) {

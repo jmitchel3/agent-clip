@@ -48,8 +48,8 @@ check(wrapWithCD("npm test", clipCwd: "/tmp", activeDir: "/tmp") == "npm test",
       "wrapWithCD should not prepend cd when already in target dir")
 check(wrapWithCD("npm test", clipCwd: "/tmp/a b", activeDir: "/tmp") == "cd '/tmp/a b' && npm test",
       "wrapWithCD must shell-quote paths with spaces")
-check(wrapWithCD("echo 1\necho 2", clipCwd: "/tmp/sub", activeDir: "/tmp") == "cd /tmp/sub\necho 1\necho 2",
-      "wrapWithCD must use newline before multiline scripts")
+check(wrapWithCD("echo 1\necho 2", clipCwd: "/tmp/sub", activeDir: "/tmp") == "cd /tmp/sub && {\necho 1\necho 2\n}",
+      "wrapWithCD must guard the whole multiline script")
 
 // Multi-token + fuzzy search parity with pick.rs.
 let fuzzyModel = PickerModel()

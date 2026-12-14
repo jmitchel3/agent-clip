@@ -1,0 +1,191 @@
+"""Run the compiled CLI under a real controlling PTY, isolated from the user's store."""
+import errno
+import fcntl
+import json
+import os
+from pathlib import Path
+import pty
+import select
+import signal
+import struct
+import subprocess
+import tempfile
+import termios
+import time
+import unittest
+
+
+BIN = Path(os.environ.get("AGENT_CLIP_BIN", Path(__file__).resolve().parents[1] / "cli/target/debug/agent-clip")).resolve()
+FRAME = b"\033[?2026l"
+PROMPT = b"cancel: "
+
+
+class Terminal:
+    def __init__(self, root, env, args):
+        self.buffer = b""
+        self.pid, self.fd = pty.fork()
+        if not self.pid:
+            try:
+                os.chdir(root)
+                fcntl.ioctl(1, termios.TIOCSWINSZ, struct.pack("HHHH", 35, 200, 0, 0))
+                os.execve(BIN, [str(BIN), *args], env)
+            finally:
+                os._exit(127)
+
+    def close(self):
+        if self.pid:
+            try:
+                os.kill(self.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            os.waitpid(self.pid, 0)
+        os.close(self.fd)
+
+    def read(self, until=None, timeout=6):
+        deadline = time.monotonic() + timeout
+        while until is None or until not in self.buffer:
+            left = deadline - time.monotonic()
+            if left <= 0 or not select.select([self.fd], [], [], left)[0]:
+                raise AssertionError(f"timeout waiting for {until!r}, saw {self.buffer[-500:]!r}")
+            try:
+                data = os.read(self.fd, 16384)
+            except OSError as exc:
+                if exc.errno != errno.EIO:
+                    raise
+                data = b""
+            if not data:
+                if until is not None:
+                    raise AssertionError(f"terminal closed before {until!r}, saw {self.buffer[-500:]!r}")
+                break
+            self.buffer += data
+        end = self.buffer.index(until) + len(until) if until else len(self.buffer)
+        data, self.buffer = self.buffer[:end], self.buffer[end:]
+        return data
+
+    def send(self, data):
+        os.write(self.fd, data)
+
+    def finish(self):
+        output = self.read()
+        _, status = os.waitpid(self.pid, 0)
+        self.pid = None
+        return os.waitstatus_to_exitcode(status), output.replace(b"\r\n", b"\n")
+
+
+class TerminalTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(prefix="ac-pty-")
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.env = dict(HOME=str(self.root), TMPDIR=str(self.root), SHELL="/bin/sh",
+                        PATH="/usr/bin:/bin", TERM="xterm-256color", LC_ALL="en_US.UTF-8",
+                        XDG_CONFIG_HOME=str(self.root / "xdg"), AGENT_CLIP_DIR=str(self.root / "store"))
+
+    def terminal(self, *args):
+        term = Terminal(self.root, self.env, args)
+        self.addCleanup(term.close)
+        return term
+
+    def cli(self, *args, text=""):
+        return subprocess.run([BIN, *args], input=text, capture_output=True, check=True, text=True,
+                              cwd=self.root, env=self.env, timeout=5).stdout
+
+    def status(self, ident="@1"):
+        return json.loads(self.cli("status", ident, "--json"))
+
+    def test_pick_search_backspace_enter_and_cancel(self):
+        self.cli("add", text="echo selected")
+        self.cli("add", text="echo other")
+        term = self.terminal("pick", "--with-token")
+        self.assertIn(b"echo other", term.read(FRAME))
+        term.send(b"selected~")
+        self.assertNotIn(b"echo selected", term.read(FRAME))
+        term.send(b"\x7f")
+        self.assertIn(b"echo selected", term.read(FRAME))
+        term.send(b"\r")
+        status, out = term.finish()
+        self.assertEqual(status, 0, out)
+        self.assertTrue(out.endswith(b"1:0\necho selected\n"), out)
+        self.assertEqual(len(self.status()["copies"]), 1)
+        term = self.terminal("pick")
+        term.read(FRAME)
+        term.send(b"\x03")
+        self.assertEqual(term.finish()[0], 1)
+        self.assertEqual(self.status("@2")["copies"], [])
+
+    def test_stale_run_and_skip_leave_replacement_queued(self):
+        for number, key in enumerate([b"\r", b"s"], 1):
+            ident = f"@{number}"
+            self.cli("add", text="printf original > marker")
+            term = self.terminal("run", ident)
+            term.read(PROMPT)
+            self.cli("replace", ident, text="printf replacement > marker")
+            term.send(key)
+            status, out = term.finish()
+            self.assertNotEqual(status, 0, out)
+            self.assertIn(b"changed", out)
+            self.assertFalse((self.root / "marker").exists())
+            clip = self.status(ident)
+            self.assertEqual((clip["revision"], clip["status"], clip["copies"], clip["archived"]),
+                             (1, "queued", [], False))
+
+    def test_editor_requires_fresh_confirmation(self):
+        self.env["EDITOR"] = """sh -c 'echo "echo modified > marker" > "$1"' sh"""
+        self.cli("add", text="echo original > marker")
+        term = self.terminal("run", "@1")
+        term.read(PROMPT)
+        term.send(b"e")
+        self.assertIn(b"modified", term.read(PROMPT))
+        term.send(b"q")
+        self.assertEqual(term.finish()[0], 0)
+        self.assertFalse((self.root / "marker").exists())
+        self.assertEqual(self.status()["status"], "queued")
+
+    def test_rechecks_group_prerequisite(self):
+        self.cli("add", "--group", "build", text="echo first")
+        self.cli("add", "--group", "build", text="echo second > marker")
+        self.cli("done", "@1")
+        term = self.terminal("run", "@2")
+        term.read(PROMPT)
+        self.cli("retry", "@1")
+        term.send(b"\r")
+        self.assertNotEqual(term.finish()[0], 0)
+        self.assertFalse((self.root / "marker").exists())
+        self.assertEqual(self.status("@2")["copies"], [])
+
+    def test_runner_forwards_interactive_input(self):
+        self.cli("add", text='printf "name? "; read -r name; echo "hello $name"')
+        term = self.terminal("run", "@1", "--capture")
+        term.read(PROMPT)
+        term.send(b"\r")
+        term.read(b"name? ")
+        term.send(b"world\r")
+        status, output = term.finish()
+        self.assertEqual(status, 0, output)
+        self.assertIn("hello world", self.status()["output_tail"])
+
+    def test_run_inside_pty(self):
+        self.cli("add", text="test -t 1 && printf done")
+        term = self.terminal("run", "@1", "--capture")
+        term.read(PROMPT)
+        term.send(b"\r")
+        status, output = term.finish()
+        self.assertEqual(status, 0, output)
+        self.assertEqual(self.status()["output_tail"], "done")
+
+    def test_waiter_and_expiry_redraw_without_clip_writes(self):
+        self.cli("add", "--ttl", "3s", text="echo countdown")
+        term = self.terminal("pick")
+        self.assertIn(b"countdown", term.read(FRAME))
+        waiter = self.terminal("wait", "@1", "--agent", "badge", "--timeout", "1.3")
+        self.assertIn(b"badge waiting", term.read(FRAME))
+        self.assertEqual(waiter.finish()[0], 124)
+        self.assertNotIn(b"badge waiting", term.read(FRAME))
+        self.assertIn(b"[redacted]", term.read(FRAME))
+        term.send(b"\r")
+        self.assertNotEqual(term.finish()[0], 0)
+        self.assertEqual(self.status()["copies"], [])
+
+
+if __name__ == "__main__":
+    unittest.main()

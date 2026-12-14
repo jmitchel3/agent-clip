@@ -10,6 +10,29 @@ use std::os::unix::io::RawFd;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// Darwin can reject /dev/tty with both EVFILT_READ and POLLNVAL. select(2)
+/// still handles it, including the timeout needed to refresh a quiet picker.
+pub fn readable<const N: usize>(fds: [RawFd; N], timeout: Duration) -> io::Result<[bool; N]> {
+    let mut set: libc::fd_set = unsafe { std::mem::zeroed() };
+    let mut nfds = 0;
+    for fd in fds {
+        if fd < 0 || fd as usize >= libc::FD_SETSIZE {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "invalid terminal descriptor"));
+        }
+        unsafe { libc::FD_SET(fd, &mut set) };
+        nfds = nfds.max(fd + 1);
+    }
+    let mut tv = libc::timeval {
+        tv_sec: timeout.as_secs() as libc::time_t,
+        tv_usec: timeout.subsec_micros() as libc::suseconds_t,
+    };
+    let rc = unsafe { libc::select(nfds, &mut set, std::ptr::null_mut(), std::ptr::null_mut(), &mut tv) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fds.map(|fd| unsafe { libc::FD_ISSET(fd, &set) }))
+}
+
 #[derive(Default, Debug, Clone, Copy)]
 pub struct WatchEvent {
     pub store: bool,
@@ -21,6 +44,7 @@ pub struct StoreWatch {
     kq: RawFd,
     dir_fd: RawFd,
     file_fd: Option<RawFd>,
+    waiters_fd: Option<RawFd>,
     file_ino: Option<u64>,
     store_path: PathBuf,
 }
@@ -82,6 +106,7 @@ impl StoreWatch {
             kq,
             dir_fd,
             file_fd: None,
+            waiters_fd: None,
             file_ino: None,
             store_path: store_path.to_path_buf(),
         };
@@ -119,6 +144,29 @@ impl StoreWatch {
                 unsafe { libc::close(fd) };
             }
         }
+    }
+
+    /// Only the picker needs notifications about waiter presence.
+    pub fn watch_waiters(&mut self, dir: &Path) -> io::Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        let fd = open_evtonly(dir)?;
+        let ev = libc::kevent {
+            ident: fd as libc::uintptr_t,
+            filter: libc::EVFILT_VNODE,
+            flags: libc::EV_ADD | libc::EV_CLEAR,
+            fflags: libc::NOTE_WRITE | libc::NOTE_RENAME | libc::NOTE_DELETE,
+            data: 0,
+            udata: std::ptr::null_mut(),
+        };
+        if let Err(e) = register(self.kq, &ev) {
+            unsafe { libc::close(fd) };
+            return Err(e);
+        }
+        if let Some(old) = self.waiters_fd.replace(fd) {
+            unsafe { libc::close(old) };
+        }
+        Ok(())
     }
 
     pub fn add_read_fd(&self, fd: RawFd) -> io::Result<()> {
@@ -190,6 +238,9 @@ impl StoreWatch {
 impl Drop for StoreWatch {
     fn drop(&mut self) {
         if let Some(fd) = self.file_fd.take() {
+            unsafe { libc::close(fd) };
+        }
+        if let Some(fd) = self.waiters_fd.take() {
             unsafe { libc::close(fd) };
         }
         unsafe {

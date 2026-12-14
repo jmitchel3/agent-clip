@@ -624,7 +624,9 @@ func shellQuote(_ s: String) -> String {
 func wrapWithCD(_ cmd: String, clipCwd: String?, activeDir: String?) -> String {
     guard let clipCwd, !clipCwd.isEmpty else { return cmd }
     if clipCwd == activeDir { return cmd }
-    if cmd.contains("\n") { return "cd \(shellQuote(clipCwd))\n\(cmd)" }
+    if cmd.rangeOfCharacter(from: CharacterSet(charactersIn: "\n;&|")) != nil {
+        return "cd \(shellQuote(clipCwd)) && {\n\(cmd)\n}"
+    }
     return "cd \(shellQuote(clipCwd)) && \(cmd)"
 }
 

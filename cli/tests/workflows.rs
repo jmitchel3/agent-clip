@@ -640,3 +640,49 @@ fn monthly_display_ids_reset_while_preserving_canonical_ids_and_lookup() {
     assert_eq!(st["id"], 504);
     assert_eq!(st["display_id"], 3);
 }
+
+#[test]
+fn missing_target_never_runs_or_records_a_delivery_without_explicit_override() {
+    let s = Sandbox::new("missing-target");
+    let removed = s.root.join("old worktree");
+    fs::create_dir(&removed).unwrap();
+    s.out_at(&removed, &["add"], "printf ran > marker");
+    fs::remove_dir(&removed).unwrap();
+    let result = s.run(&["run", "@1", "--yes"], "");
+    assert!(!result.status.success());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("target directory"));
+    assert!(!s.cwd.join("marker").exists());
+    assert_eq!(s.status("@1")["copies"], json!([]));
+    assert_eq!(s.status("@1")["status"], "queued");
+    s.out(&["run", "@1", "--yes", "--no-cd"], "");
+    assert_eq!(fs::read_to_string(s.cwd.join("marker")).unwrap(), "ran");
+}
+
+#[test]
+fn cwd_filter_does_not_suppress_cd_and_failed_cd_guards_the_whole_script() {
+    let s = Sandbox::new("cwd-filter");
+    let target = s.root.join("someone's worktree");
+    for (idx, script) in [
+        "printf ok > marker",
+        "false; printf ok > marker",
+        "false || printf ok > marker",
+        "echo first\ncat <<'END' > marker\nok\nEND",
+    ].iter().enumerate() {
+        fs::create_dir(&target).unwrap();
+        s.out_at(&target, &["add"], script);
+        let payload = s.out(&["pull", "--cwd", target.to_str().unwrap(), "--cd"], "");
+        assert!(payload.starts_with("cd "), "{idx} {payload:?}");
+        for shell in ["/bin/bash", "/bin/zsh"] {
+            if !Path::new(shell).exists() { continue; }
+            let exec = || Command::new(shell).args(["-c", &payload]).current_dir(&s.cwd).output().unwrap();
+            assert!(exec().status.success(), "{shell}: {payload}");
+            assert_eq!(fs::read_to_string(target.join("marker")).unwrap().trim(), "ok");
+            fs::remove_file(target.join("marker")).unwrap();
+            fs::remove_dir(&target).unwrap();
+            assert!(!exec().status.success(), "{shell}: {payload}");
+            assert!(!s.cwd.join("marker").exists());
+            fs::create_dir(&target).unwrap();
+        }
+        fs::remove_dir(&target).unwrap();
+    }
+}

@@ -1,4 +1,4 @@
-//! Live "agent waiting" presence markers stored under `$AGENT_CLIP_DIR/waiters/<id>.<pid>.json`.
+//! Live "agent waiting" presence markers stored under `$AGENT_CLIP_DIR/waiters/<id>.<pid>.<sequence>.json`.
 //!
 //! Any process waiting on a clip (via `agent-clip wait` or MCP `wait_for_command`) creates a
 //! marker for the duration of the wait and removes it on drop. Readers verify PID liveness with
@@ -11,6 +11,9 @@ use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct WaiterInfo {
@@ -35,7 +38,10 @@ impl WaiterGuard {
             let _ = DirBuilder::new().recursive(true).mode(0o700).create(&dir);
         }
         let pid = std::process::id() as i32;
-        let path = dir.join(format!("{id}.{pid}.json"));
+        // Multiple MCP requests may wait on the same ID and process concurrently.
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = dir.join(format!("{id}.{pid}.{sequence}.json"));
+        let tmp = path.with_extension("tmp");
         let now = super::now();
         let payload = json!({
             "id": id,
@@ -49,9 +55,13 @@ impl WaiterGuard {
             .truncate(true)
             .write(true)
             .mode(0o600)
-            .open(&path)
+            .open(&tmp)
             .ok()?;
-        let _ = f.write_all(payload.to_string().as_bytes());
+        // Readers can immediately discard malformed markers. Publish only complete JSON.
+        if f.write_all(payload.to_string().as_bytes()).and_then(|_| fs::rename(&tmp, &path)).is_err() {
+            let _ = fs::remove_file(&tmp);
+            return None;
+        }
         Some(Self { path })
     }
 }
@@ -93,8 +103,8 @@ pub fn active_waiters(store_dir: &Path) -> HashMap<i64, WaiterInfo> {
             let _ = fs::remove_file(&path);
             continue;
         };
-        // Clean up dead processes or long-expired markers.
-        if !pid_alive(info.pid) || (info.deadline_at > 0.0 && now > info.deadline_at + 10.0) {
+        // Clean up dead processes or expired markers.
+        if !pid_alive(info.pid) || (info.deadline_at > 0.0 && now >= info.deadline_at) {
             let _ = fs::remove_file(&path);
             continue;
         }

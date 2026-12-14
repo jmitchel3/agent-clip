@@ -156,7 +156,7 @@ fn try_lock(p: &Paths) -> Result<Lock, String> {
 }
 
 /// Only the fields the CLI reads; everything else stays in the raw line.
-#[derive(Deserialize, Default)]
+#[derive(Clone, Deserialize, Default)]
 #[serde(default)]
 struct Clip {
     id: Option<i64>,
@@ -178,6 +178,14 @@ struct Clip {
     sensitive: Option<bool>,
     ephemeral: Option<bool>,
     expires_at: Option<f64>,
+    redacted: Option<bool>,
+}
+
+/// A monthly number can be reused. Only this pair identifies the command that was reviewed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ReviewKey {
+    id: i64,
+    revision: u64,
 }
 
 impl Clip {
@@ -220,12 +228,21 @@ impl Clip {
     fn note(&self) -> &str {
         self.note.as_deref().unwrap_or("")
     }
-    fn cmd(&self) -> &str {
+    fn review_key(&self) -> ReviewKey {
+        ReviewKey { id: self.id(), revision: self.revision() }
+    }
+    fn available_command(&self) -> Result<&str, &'static str> {
         if self.is_expired() {
-            "[redacted]"
-        } else {
-            self.cmd.as_deref().unwrap_or("")
+            return Err("clip expired; replace it or archive it");
         }
+        if self.redacted == Some(true) || (self.ephemeral() && matches!(self.state(), "succeeded" | "failed")) {
+            return Err("clip was redacted; replace it or archive it");
+        }
+        self.cmd.as_deref().filter(|cmd| !cmd.trim().is_empty() && !cmd.contains('\0'))
+            .ok_or("clip has no usable command")
+    }
+    fn cmd(&self) -> &str {
+        self.available_command().unwrap_or("[redacted]")
     }
     fn copies(&self) -> usize {
         self.copies.as_ref().map_or(0, Vec::len)
@@ -254,7 +271,7 @@ impl Clip {
             .unwrap_or_else(|| if self.copies() > 0 { "copied" } else { "queued" })
     }
     fn pending(&self) -> bool {
-        !self.archived() && self.state() == "queued"
+        !self.archived() && self.state() == "queued" && self.available_command().is_ok()
     }
     fn revision(&self) -> u64 {
         self.revision.unwrap_or(0)
@@ -607,7 +624,11 @@ impl Store {
     }
 
     fn load_active_and_canonical_id(p: &Paths, id: i64) -> Store {
-        Self::try_load_mode(p, LoadMode::ActiveAndRefs(vec![ClipRef::Canonical(id)])).unwrap_or_else(|e| die(&e))
+        Self::try_load_active_and_canonical_id(p, id).unwrap_or_else(|e| die(&e))
+    }
+
+    fn try_load_active_and_canonical_id(p: &Paths, id: i64) -> Result<Store, String> {
+        Self::try_load_mode(p, LoadMode::ActiveAndRefs(vec![ClipRef::Canonical(id)]))
     }
 
     fn try_load(p: &Paths) -> Result<Store, String> {
@@ -676,21 +697,24 @@ impl Store {
     }
 
     fn max_display_id_for_period(&self, period: &str) -> i64 {
+        // A legacy row has a timestamp but no explicit month. Convert the month
+        // to local time boundaries just once, even for a mostly archived store.
+        let mut bounds = None;
         self.entries
             .iter()
-            .filter_map(|e| {
-                let eff_period = e
-                    .period
-                    .as_deref()
-                    .filter(|s| !s.is_empty())
-                    .map(String::from)
-                    .or_else(|| e.ts.filter(|&t| t > 0.0).map(local_ym));
-                if eff_period.as_deref() == Some(period) {
-                    e.display_id.or(e.id)
-                } else {
-                    None
+            .filter(|e| {
+                if let Some(stored) = e.period.as_deref().filter(|s| !s.is_empty()) {
+                    return stored == period;
+                }
+                let Some(ts) = e.ts.filter(|t| *t > 0.0) else {
+                    return false;
+                };
+                match *bounds.get_or_insert_with(|| local_month_bounds(period)) {
+                    Some((start, end)) => ts >= start && ts < end,
+                    None => local_ym(ts) == period,
                 }
             })
+            .filter_map(|e| e.display_id.or(e.id))
             .max()
             .unwrap_or(0)
     }
@@ -705,6 +729,14 @@ impl Store {
 
     fn find_canonical(&self, id: i64) -> Option<usize> {
         self.clips().find(|(_, c)| c.id() == id).map(|(i, _)| i)
+    }
+
+    fn reviewed_index(&self, key: ReviewKey) -> Result<usize, String> {
+        let i = self.find_canonical(key.id).ok_or_else(|| format!("clip @{} no longer exists", key.id))?;
+        if self.clip(i).review_key() != key {
+            return Err(format!("clip @{} changed since review; review the new command first", key.id));
+        }
+        Ok(i)
     }
 
     fn try_find(&self, ident: &str) -> Option<usize> {
@@ -1299,6 +1331,30 @@ fn local_ym(ts: f64) -> String {
     format!("{:04}-{:02}", tm.tm_year + 1900, tm.tm_mon + 1)
 }
 
+/// Return the half-open local month interval. Let the system calendar handle
+/// December rollover and changes to daylight saving time between the boundaries.
+fn local_month_bounds(period: &str) -> Option<(f64, f64)> {
+    let (year, month) = period.split_once('-')?;
+    let month = month.parse::<i32>().ok().filter(|m| (1..=12).contains(m))?;
+    let mut first: libc::tm = unsafe { std::mem::zeroed() };
+    first.tm_year = year.parse::<i32>().ok()?.checked_sub(1900)?;
+    first.tm_mon = month - 1;
+    first.tm_mday = 1;
+    first.tm_isdst = -1;
+    let mut next = first;
+    next.tm_mon += 1;
+    let start = unsafe { libc::mktime(&mut first) } as f64;
+    let end = unsafe { libc::mktime(&mut next) } as f64;
+    // Fall back to the per-row conversion if midnight was ambiguous or unavailable.
+    (start > 0.0
+        && end > start
+        && local_ym(start - 1.0) != period
+        && local_ym(start) == period
+        && local_ym(end - 1.0) == period
+        && local_ym(end) != period)
+        .then_some((start, end))
+}
+
 pub fn current_period() -> String {
     local_ym(now())
 }
@@ -1461,6 +1517,9 @@ impl GroupBlockers {
     }
 
     fn is_ready(&self, clip: &Clip) -> bool {
+        if clip.archived() || clip.available_command().is_err() {
+            return false;
+        }
         let Some(group) = clip.group() else { return true };
         let cwd = self.canon.get(clip.cwd()).cloned().unwrap_or_else(|| {
             if clip.cwd().is_empty() {
@@ -1477,49 +1536,29 @@ impl GroupBlockers {
 
 /// A named sequence is local to its project and exact working directory. Archiving
 /// a step deliberately skips it; delivery alone never completes a prerequisite.
-fn group_ready(store: &Store, clip: &Clip) -> bool {
-    let Some(group) = clip.group() else { return true };
-    let target_cwd = if clip.cwd().is_empty() {
-        String::new()
-    } else {
-        directory_identity(Path::new(clip.cwd()))
-    };
-    let mut canon: HashMap<&str, String> = HashMap::new();
-    !store.clips().any(|(_, prior)| {
-        if prior.id() >= clip.id()
-            || prior.archived()
-            || prior.state() == "succeeded"
-            || prior.project() != clip.project()
-            || prior.group() != Some(group)
-        {
-            return false;
-        }
-        let prior_cwd = canon.entry(prior.cwd()).or_insert_with(|| {
-            if prior.cwd().is_empty() {
-                String::new()
-            } else {
-                directory_identity(Path::new(prior.cwd()))
-            }
-        });
-        prior_cwd == &target_cwd
-    })
+fn ready_command(store: &Store, index: usize) -> Result<&str, &'static str> {
+    let c = store.clip(index);
+    if c.archived() {
+        return Err("clip is archived; restore it before handing it off");
+    }
+    let cmd = c.available_command()?;
+    if c.group().is_some() && !GroupBlockers::new(store).is_ready(c) {
+        return Err("an earlier group step is unfinished; mark it done or archive it before continuing");
+    }
+    Ok(cmd)
 }
 
-fn require_ready(store: &Store, index: usize) {
-    if store.clip(index).archived() {
-        die("clip is archived; restore it before handing it off");
-    }
-    if !group_ready(store, store.clip(index)) {
-        die("an earlier group step is unfinished; mark it done or archive it before continuing");
-    }
+fn require_ready(store: &Store, index: usize) -> &str {
+    ready_command(store, index).unwrap_or_else(|e| die(e))
 }
 
 fn wrap_with_cd(cmd: &str, clip_cwd: &str, current_cwd: &str) -> String {
     if clip_cwd.is_empty() || same_directory(clip_cwd, current_cwd) {
         return cmd.to_string();
     }
-    if cmd.contains('\n') {
-        format!("cd {}\n{cmd}", sh_quote(clip_cwd))
+    // Guard the entire script, including lists, OR branches, background jobs and heredocs.
+    if cmd.contains(['\n', ';', '&', '|']) {
+        format!("cd {} && {{\n{cmd}\n}}", sh_quote(clip_cwd))
     } else {
         format!("cd {} && {cmd}", sh_quote(clip_cwd))
     }
@@ -1878,12 +1917,12 @@ fn cmd_copy(args: &[String]) {
                 .unwrap_or_else(|| die("nothing to copy"))
         }
     };
-    require_ready(&s, i);
+    let command = require_ready(&s, i);
     let text = if a.flag("cd") {
         let cur = directory_identity(&std::env::current_dir().unwrap_or_default());
-        wrap_with_cd(s.clip(i).cmd(), s.clip(i).cwd(), &cur)
+        wrap_with_cd(command, s.clip(i).cwd(), &cur)
     } else {
-        s.clip(i).cmd().to_string()
+        command.to_string()
     };
     pbcopy(&text);
     s.record_copy(i);
@@ -1935,17 +1974,14 @@ fn cmd_pull_mode(args: &[String], next: bool) {
         Some(id) => Store::load_active_and_ids(&p, &[id]),
         None => Store::load_active(&p),
     };
-    let caller_cwd = directory_identity(
-        &a.val("cwd")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default()),
-    );
+    let caller_cwd = directory_identity(&std::env::current_dir().unwrap_or_else(|e| die(&format!("cannot determine current directory: {e}"))));
+    let selection_cwd = a.val("cwd").map(|dir| directory_identity(Path::new(dir))).unwrap_or_else(|| caller_cwd.clone());
     let i = match a.pos.first() {
         Some(id) => s.find(id),
         None => {
             let project = a
                 .val("project")
-                .map_or_else(|| detect_project(Path::new(&caller_cwd)), String::from);
+                .map_or_else(|| detect_project(Path::new(&selection_cwd)), String::from);
             let local = a.val("cwd").is_some() || a.val("project").is_none();
             let blockers = GroupBlockers::new(&s);
             let all_project = visible(&s, false, Some(&project));
@@ -1953,7 +1989,7 @@ fn cmd_pull_mode(args: &[String], next: bool) {
                 .iter()
                 .copied()
                 .filter(|(_, c)| {
-                    (!local || c.cwd().is_empty() || same_directory(c.cwd(), &caller_cwd))
+                    (!local || c.cwd().is_empty() || same_directory(c.cwd(), &selection_cwd))
                         && a.val("group").is_none_or(|group| c.group() == Some(group))
                         && blockers.is_ready(c)
                 })
@@ -1982,7 +2018,7 @@ fn cmd_pull_mode(args: &[String], next: bool) {
                                 && blockers.is_ready(c)
                                 && a.val("group").is_none_or(|g| c.group() == Some(g))
                                 && !c.cwd().is_empty()
-                                && !same_directory(c.cwd(), &caller_cwd)
+                                && !same_directory(c.cwd(), &selection_cwd)
                         })
                         .collect();
                     if !elsewhere.is_empty() {
@@ -1994,7 +2030,7 @@ fn cmd_pull_mode(args: &[String], next: bool) {
                             .collect();
                         let first_ref = elsewhere[0].1.cli_ref(&cur_period);
                         die(&format!(
-                            "nothing queued in {caller_cwd} ({} queued elsewhere in {project}: {} — run 'ac {first_ref}' or 'ac -p {project}')",
+                            "nothing queued in {selection_cwd} ({} queued elsewhere in {project}: {} — run 'ac {first_ref}' or 'ac -p {project}')",
                             elsewhere.len(),
                             summary.join(", ")
                         ));
@@ -2004,12 +2040,12 @@ fn cmd_pull_mode(args: &[String], next: bool) {
             })
         }
     };
-    require_ready(&s, i);
+    let command = require_ready(&s, i);
     let c = s.clip(i);
     let delivered_cmd = if a.flag("cd") {
-        wrap_with_cd(c.cmd(), c.cwd(), &caller_cwd)
+        wrap_with_cd(command, c.cwd(), &caller_cwd)
     } else {
-        c.cmd().to_string()
+        command.to_string()
     };
     let out = if a.flag("json") {
         serde_json::to_string(&json!({
@@ -2446,6 +2482,33 @@ mod tests {
     }
 
     #[test]
+    fn legacy_month_numbers_respect_local_boundaries_and_explicit_overrides() {
+        for period in ["2024-02", "2026-03", "2026-11", "2026-12", "2027-01"] {
+            let (start, end) = local_month_bounds(period).expect("local calendar month");
+            let entry = |id, ts, month: Option<&str>| Entry {
+                raw: String::new(),
+                id: Some(id),
+                display_id: None,
+                period: month.map(String::from),
+                ts: Some(ts),
+                clip: None,
+            };
+            let mut store = Store {
+                entries: vec![entry(91, start - 0.25, None), entry(92, end, None)],
+                ends_with_newline: true,
+            };
+            assert_eq!(store.max_display_id_for_period(period), 0);
+            store.entries.push(entry(8, start, None));
+            assert_eq!(store.max_display_id_for_period(period), 8);
+            store.entries.push(entry(9, end - 0.25, None));
+            assert_eq!(store.max_display_id_for_period(period), 9);
+            store.entries.push(entry(93, start, Some("1999-12")));
+            store.entries.push(entry(11, end, Some(period)));
+            assert_eq!(store.max_display_id_for_period(period), 11);
+        }
+    }
+
+    #[test]
     fn clip_ref_parses_display_period_and_canonical_forms() {
         assert_eq!(ClipRef::parse("12"), Some(ClipRef::DisplayOrCanonical(12)));
         assert_eq!(ClipRef::parse("#12"), Some(ClipRef::DisplayOrCanonical(12)));
@@ -2505,7 +2568,7 @@ mod tests {
         );
         assert_eq!(
             wrap_with_cd("echo 1\necho 2", "/tmp/sub", "/tmp"),
-            "cd /tmp/sub\necho 1\necho 2"
+            "cd /tmp/sub && {\necho 1\necho 2\n}"
         );
     }
 }
