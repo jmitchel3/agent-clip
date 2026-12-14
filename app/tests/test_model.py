@@ -102,6 +102,8 @@ let waiterJSON = "{\"id\":11,\"pid\":\(ProcessInfo.processInfo.processIdentifier
 try waiterJSON.write(to: waiterFile, atomically: true, encoding: .utf8)
 let activeW = loadActiveWaiters()
 check(activeW[11]?.agent == "claude", "Active waiter not loaded")
+check(WaiterInfo(id: 12, pid: 2, agent: "test", deadlineAt: .greatestFiniteMagnitude).label == "test waiting",
+      "An oversized deadline must not trap during label formatting")
 let waitModel = PickerModel()
 waitModel.load([row(12), row(11)], waiters: activeW)
 check(waitModel.items.first?.id == 11, "Waited-on clip must pin to top of picker")
@@ -364,6 +366,16 @@ try file.write(contentsOf: Data("{\"id\":3}\n".utf8))
 try file.close()
 pump("append notification after rename") { notifications > afterRename }
 print("Watcher delivered atomic replacement and append in \(Double(DispatchTime.now().uptimeNanoseconds - eventStart) / 1e6) ms total")
+// Replacing the marker directory must not leave us watching its old inode.
+let removedWaiters = storeDir.appendingPathComponent("former-waiters")
+let beforeMove = notifications
+try FileManager.default.moveItem(at: waitersDir, to: removedWaiters)
+try FileManager.default.createDirectory(at: waitersDir, withIntermediateDirectories: true)
+pump("replacement waiter directory") { notifications > beforeMove }
+let beforeMarker = notifications
+try "{}".write(to: waitersDir.appendingPathComponent("marker.tmp"), atomically: false, encoding: .utf8)
+pump("new marker in replacement directory") { notifications > beforeMarker }
+print("Watcher followed a new waiter directory")
 // A copy offered before a concurrent CLI replacement must never mark that replacement copied.
 let offered = "{\"id\":8,\"cmd\":\"echo offered\",\"cwd\":\"/tmp\",\"revision\":1,\"ephemeral\":true}\n"
 try offered.write(to: storeURL, atomically: true, encoding: .utf8)

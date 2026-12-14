@@ -324,11 +324,10 @@ final class ClipStore {
 /// with kqueue, so the app sleeps until something writes instead of polling.
 final class StoreWatcher {
     private let queue = DispatchQueue(label: "agent-clip.watcher")
-    private var dirSource: DispatchSourceFileSystemObject?
-    private var waitersSource: DispatchSourceFileSystemObject?
-    private var fileSource: DispatchSourceFileSystemObject?
-    private var waitersIno: UInt64?
-    private var fileIno: UInt64?
+    private typealias Watch = (source: DispatchSourceFileSystemObject, inode: UInt64)
+    private var dirSource: Watch?
+    private var waitersSource: Watch?
+    private var fileSource: Watch?
     private var scheduled = false
     private let onChange: () -> Void
 
@@ -339,47 +338,41 @@ final class StoreWatcher {
 
     private func start() {
         precondition(!Thread.isMainThread)
-        try? FileManager.default.createDirectory(at: storeDir, withIntermediateDirectories: true)
-        dirSource = watch(storeDir.path, [.write]) { [weak self] in self?.changed() }
-        watchWaitersIfNeeded()
-        watchFileIfNeeded()
+        try? FileManager.default.createDirectory(at: storeDir, withIntermediateDirectories: true,
+                                                 attributes: [.posixPermissions: 0o700])
+        dirSource = watch(storeDir, [.write])
+        updateWatches()
         DispatchQueue.main.async(execute: onChange)
     }
 
-    private func watch(_ path: String, _ mask: DispatchSource.FileSystemEvent,
-                       _ handler: @escaping () -> Void) -> DispatchSourceFileSystemObject? {
-        let fd = open(path, O_EVTONLY)
+    private func watch(_ url: URL, _ mask: DispatchSource.FileSystemEvent) -> Watch? {
+        let fd = open(url.path, O_EVTONLY | O_CLOEXEC)
         guard fd >= 0 else { return nil }
-        let s = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: mask, queue: queue)
-        s.setEventHandler(handler: handler)
-        s.setCancelHandler { close(fd) }
-        s.resume()
-        return s
+        var st = stat()
+        guard fstat(fd, &st) == 0 else { close(fd); return nil }
+        let source = DispatchSource.makeFileSystemObjectSource(fileDescriptor: fd, eventMask: mask, queue: queue)
+        source.setEventHandler { [weak self] in self?.changed() }
+        source.setCancelHandler { close(fd) }
+        source.resume()
+        return (source, st.st_ino)
     }
 
-    private func watchWaitersIfNeeded() {
+    // The name may be replaced while we register the watch. Remember the
+    // inode of the descriptor we actually opened, and re-arm on a mismatch.
+    private func refreshed(_ current: Watch?, at url: URL, mask: DispatchSource.FileSystemEvent) -> Watch? {
         var st = stat()
-        let ino = stat(waitersDir.path, &st) == 0 ? st.st_ino : nil
-        guard ino != waitersIno || (ino != nil && waitersSource == nil) else { return }
-        waitersSource?.cancel()
-        waitersSource = nil
-        waitersIno = ino
-        if ino != nil {
-            waitersSource = watch(waitersDir.path, [.write, .delete, .rename]) { [weak self] in self?.changed() }
+        guard stat(url.path, &st) == 0 else {
+            current?.source.cancel()
+            return nil
         }
+        if current?.inode == st.st_ino { return current }
+        current?.source.cancel()
+        return watch(url, mask)
     }
 
-    /// Re-arm only when the file's inode actually changed (atomic rename or first creation).
-    private func watchFileIfNeeded() {
-        var st = stat()
-        let ino: UInt64? = stat(storeURL.path, &st) == 0 ? st.st_ino : nil
-        guard ino != fileIno || (ino != nil && fileSource == nil) else { return }
-        fileSource?.cancel()
-        fileSource = nil
-        fileIno = nil
-        guard let ino else { return }
-        fileSource = watch(storeURL.path, [.write, .extend, .delete, .rename]) { [weak self] in self?.changed() }
-        if fileSource != nil { fileIno = ino }
+    private func updateWatches() {
+        waitersSource = refreshed(waitersSource, at: waitersDir, mask: [.write, .delete, .rename])
+        fileSource = refreshed(fileSource, at: storeURL, mask: [.write, .extend, .delete, .rename])
     }
 
     private func changed() {
@@ -389,8 +382,7 @@ final class StoreWatcher {
         // Coalesce the burst of events one write produces within one queue turn.
         queue.async { [weak self] in
             self?.scheduled = false
-            self?.watchWaitersIfNeeded()
-            self?.watchFileIfNeeded()
+            self?.updateWatches()
             if let self { DispatchQueue.main.async(execute: self.onChange) }
         }
     }
@@ -403,7 +395,7 @@ struct WaiterInfo: Equatable {
     let deadlineAt: Double
 
     var label: String {
-        let left = Int(max(0, deadlineAt - Date().timeIntervalSince1970))
+        let left = Int(exactly: max(0, deadlineAt - Date().timeIntervalSince1970).rounded(.up)) ?? 0
         let who = agent.isEmpty || agent == "unknown" ? "Agent" : agent
         return left > 0 ? "\(who) waiting · \(left)s" : "\(who) waiting"
     }

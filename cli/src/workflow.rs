@@ -335,7 +335,8 @@ impl WaitRequest {
             if c.archived() || matches!(c.state(), "succeeded" | "failed") || c.available_command().is_err() {
                 return Ok((s, i, false));
             }
-            let remaining = self.timeout.saturating_sub(started.elapsed());
+            let since = Instant::now();
+            let remaining = self.timeout.saturating_sub(since.duration_since(started));
             if remaining.is_zero() {
                 return Ok((s, i, true));
             }
@@ -348,7 +349,6 @@ impl WaitRequest {
                 marker = waiters::WaiterGuard::register(&p.dir, self.key.id, &self.agent, remaining.as_secs_f64());
             }
             drop(s);
-            let since = Instant::now();
             while file_stamp(&p.store) == observed {
                 let left = delay.saturating_sub(since.elapsed());
                 if left.is_zero() {

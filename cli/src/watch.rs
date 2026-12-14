@@ -1,12 +1,10 @@
 //! Event-driven watching via macOS kqueue: zero-polling store change detection,
 //! terminal input multiplexing, and instant SIGWINCH resize notifications.
 
-use std::ffi::CString;
-use std::fs;
+use std::fs::{self, File};
 use std::io;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
-use std::os::unix::io::RawFd;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -44,23 +42,34 @@ pub struct WatchEvent {
 }
 
 pub struct StoreWatch {
-    kq: RawFd,
-    dir_fd: RawFd,
-    file_fd: Option<RawFd>,
-    waiters_fd: Option<RawFd>,
-    file_ino: Option<u64>,
+    kq: OwnedFd,
+    _dir: File,
+    file: Option<File>,
+    waiters: Option<(PathBuf, File)>,
     store_path: PathBuf,
 }
 
-fn open_evtonly(path: &Path) -> io::Result<RawFd> {
-    let cpath = CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains NUL"))?;
-    let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_EVTONLY | libc::O_CLOEXEC) };
-    if fd < 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(fd)
+// A rename can occur between opening and registering a vnode. Compare the
+// actual open descriptor with the current path, never two reads of the path.
+fn same_inode(file: &File, path: &Path) -> bool {
+    match (file.metadata(), path.metadata()) {
+        (Ok(a), Ok(b)) => a.ino() == b.ino() && a.dev() == b.dev(),
+        _ => false,
     }
+}
+
+fn watch_path(kq: &OwnedFd, path: &Path, flags: u32) -> io::Result<File> {
+    let file = File::options().read(true).custom_flags(libc::O_EVTONLY).open(path)?;
+    let event = libc::kevent {
+        ident: file.as_raw_fd() as libc::uintptr_t,
+        filter: libc::EVFILT_VNODE,
+        flags: libc::EV_ADD | libc::EV_CLEAR,
+        fflags: flags,
+        data: 0,
+        udata: std::ptr::null_mut(),
+    };
+    register(kq.as_raw_fd(), &event)?;
+    Ok(file)
 }
 
 fn register(kq: RawFd, ev: &libc::kevent) -> io::Result<()> {
@@ -83,101 +92,55 @@ fn register(kq: RawFd, ev: &libc::kevent) -> io::Result<()> {
 
 impl StoreWatch {
     pub fn new(dir: &Path, store_path: &Path) -> io::Result<Self> {
-        let _ = fs::create_dir_all(dir);
-        let kq = unsafe { libc::kqueue() };
-        if kq < 0 {
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+        let fd = unsafe { libc::kqueue() };
+        if fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        unsafe { libc::fcntl(kq, libc::F_SETFD, libc::FD_CLOEXEC) };
-
-        let dir_fd = match open_evtonly(dir) {
-            Ok(fd) => fd,
-            Err(e) => {
-                unsafe { libc::close(kq) };
-                return Err(e);
-            }
-        };
-
-        let dir_ev = libc::kevent {
-            ident: dir_fd as libc::uintptr_t,
-            filter: libc::EVFILT_VNODE,
-            flags: libc::EV_ADD | libc::EV_CLEAR,
-            fflags: libc::NOTE_WRITE | libc::NOTE_EXTEND | libc::NOTE_RENAME | libc::NOTE_DELETE,
-            data: 0,
-            udata: std::ptr::null_mut(),
-        };
-        if let Err(e) = register(kq, &dir_ev) {
-            unsafe {
-                libc::close(dir_fd);
-                libc::close(kq);
-            }
-            return Err(e);
+        // SAFETY: the kqueue descriptor is newly allocated and owned here.
+        let kq = unsafe { OwnedFd::from_raw_fd(fd) };
+        if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
         }
-
-        let mut w = Self {
+        let dir = watch_path(
+            &kq,
+            dir,
+            libc::NOTE_WRITE | libc::NOTE_EXTEND | libc::NOTE_RENAME | libc::NOTE_DELETE,
+        )?;
+        let mut watch = Self {
             kq,
-            dir_fd,
-            file_fd: None,
-            waiters_fd: None,
-            file_ino: None,
-            store_path: store_path.to_path_buf(),
+            _dir: dir,
+            file: None,
+            waiters: None,
+            store_path: store_path.to_owned(),
         };
-        w.arm_file();
-        Ok(w)
+        watch.arm_file()?;
+        Ok(watch)
     }
 
-    /// Re-arm the store file vnode watch only when its inode changed (or appeared/disappeared).
-    pub fn arm_file(&mut self) {
-        let current_ino = fs::metadata(&self.store_path).ok().map(|m| m.ino());
-        if current_ino == self.file_ino && self.file_fd.is_some() == current_ino.is_some() {
-            return;
+    /// Watch appends on the current file and atomic replacements in its parent.
+    fn arm_file(&mut self) -> io::Result<()> {
+        if self
+            .file
+            .as_ref()
+            .is_some_and(|file| same_inode(file, &self.store_path))
+        {
+            return Ok(());
         }
-        if let Some(old) = self.file_fd.take() {
-            unsafe { libc::close(old) };
-        }
-        self.file_ino = None;
-        if let Ok(fd) = open_evtonly(&self.store_path) {
-            let ev = libc::kevent {
-                ident: fd as libc::uintptr_t,
-                filter: libc::EVFILT_VNODE,
-                flags: libc::EV_ADD | libc::EV_CLEAR,
-                fflags: libc::NOTE_WRITE
-                    | libc::NOTE_EXTEND
-                    | libc::NOTE_DELETE
-                    | libc::NOTE_RENAME
-                    | libc::NOTE_ATTRIB,
-                data: 0,
-                udata: std::ptr::null_mut(),
-            };
-            if register(self.kq, &ev).is_ok() {
-                self.file_fd = Some(fd);
-                self.file_ino = fs::metadata(&self.store_path).ok().map(|m| m.ino());
-            } else {
-                unsafe { libc::close(fd) };
-            }
-        }
+        let flags = libc::NOTE_WRITE | libc::NOTE_EXTEND | libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_ATTRIB;
+        self.file = match watch_path(&self.kq, &self.store_path, flags) {
+            Ok(file) => Some(file),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        };
+        Ok(())
     }
 
     /// Only the picker needs notifications about waiter presence.
     pub fn watch_waiters(&mut self, dir: &Path) -> io::Result<()> {
-        use std::os::unix::fs::DirBuilderExt;
         fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
-        let fd = open_evtonly(dir)?;
-        let ev = libc::kevent {
-            ident: fd as libc::uintptr_t,
-            filter: libc::EVFILT_VNODE,
-            flags: libc::EV_ADD | libc::EV_CLEAR,
-            fflags: libc::NOTE_WRITE | libc::NOTE_RENAME | libc::NOTE_DELETE,
-            data: 0,
-            udata: std::ptr::null_mut(),
-        };
-        if let Err(e) = register(self.kq, &ev) {
-            unsafe { libc::close(fd) };
-            return Err(e);
-        }
-        if let Some(old) = self.waiters_fd.replace(fd) {
-            unsafe { libc::close(old) };
-        }
+        let file = watch_path(&self.kq, dir, libc::NOTE_WRITE | libc::NOTE_RENAME | libc::NOTE_DELETE)?;
+        self.waiters = Some((dir.to_owned(), file));
         Ok(())
     }
 
@@ -190,7 +153,7 @@ impl StoreWatch {
             data: 0,
             udata: std::ptr::null_mut(),
         };
-        register(self.kq, &ev)
+        register(self.kq.as_raw_fd(), &ev)
     }
 
     pub fn add_signal(&self, signal: i32) -> io::Result<()> {
@@ -202,7 +165,7 @@ impl StoreWatch {
             data: 0,
             udata: std::ptr::null_mut(),
         };
-        register(self.kq, &ev)
+        register(self.kq.as_raw_fd(), &ev)
     }
 
     pub fn wait(&mut self, timeout: Option<Duration>) -> io::Result<WatchEvent> {
@@ -214,7 +177,7 @@ impl StoreWatch {
         let ts_ptr = ts.as_ref().map_or(std::ptr::null(), |t| t as *const libc::timespec);
         let n = unsafe {
             libc::kevent(
-                self.kq,
+                self.kq.as_raw_fd(),
                 std::ptr::null(),
                 0,
                 events.as_mut_ptr(),
@@ -239,24 +202,14 @@ impl StoreWatch {
             }
         }
         if out.store {
-            self.arm_file();
+            self.arm_file()?;
+            if let Some((dir, file)) = &self.waiters {
+                if !same_inode(file, dir) {
+                    self.watch_waiters(&dir.clone())?;
+                }
+            }
         }
         Ok(out)
-    }
-}
-
-impl Drop for StoreWatch {
-    fn drop(&mut self) {
-        if let Some(fd) = self.file_fd.take() {
-            unsafe { libc::close(fd) };
-        }
-        if let Some(fd) = self.waiters_fd.take() {
-            unsafe { libc::close(fd) };
-        }
-        unsafe {
-            libc::close(self.dir_fd);
-            libc::close(self.kq);
-        }
     }
 }
 
@@ -264,6 +217,28 @@ impl Drop for StoreWatch {
 mod tests {
     use super::*;
     use std::thread;
+
+    #[test]
+    fn watches_follow_replaced_store_and_waiter_directory() {
+        let dir = std::env::temp_dir().join(format!("agent-clip-watch-rearm-{}", std::process::id()));
+        let store = dir.join("clips.jsonl");
+        let waiters = dir.join("waiters");
+        let mut watch = StoreWatch::new(&dir, &store).unwrap();
+        watch.watch_waiters(&waiters).unwrap();
+        fs::write(&store, "{}").unwrap();
+        assert!(watch.wait(Some(Duration::from_secs(2))).unwrap().store);
+        fs::write(dir.join("replacement"), "[]").unwrap();
+        fs::rename(dir.join("replacement"), &store).unwrap();
+        fs::rename(&waiters, dir.join("old")).unwrap();
+        fs::create_dir(&waiters).unwrap();
+        assert!(watch.wait(Some(Duration::from_secs(2))).unwrap().store);
+        assert!(same_inode(watch.file.as_ref().unwrap(), &store));
+        assert!(same_inode(&watch.waiters.as_ref().unwrap().1, &waiters));
+        fs::write(waiters.join("new.json"), "{}").unwrap();
+        assert!(watch.wait(Some(Duration::from_secs(2))).unwrap().store);
+        drop(watch);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn kqueue_wakes_immediately_on_atomic_rename() {
