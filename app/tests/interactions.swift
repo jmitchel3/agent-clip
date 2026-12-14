@@ -3,6 +3,13 @@
 setbuf(stdout, nil)
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
+app.mainMenu = applicationMenu()
+let edit = app.mainMenu!.item(withTitle: "Edit")!.submenu!
+for (key, selector) in [("a", "selectAll:"), ("v", "paste:"), ("c", "copy:"), ("x", "cut:"), ("z", "undo:")] {
+    precondition(edit.items.contains { $0.keyEquivalent == key && $0.action == NSSelectorFromString(selector)
+        && $0.keyEquivalentModifierMask == .command })
+}
+precondition(edit.item(withTitle: "Redo")!.keyEquivalentModifierMask == [.command, .shift])
 UserDefaults.standard.register(defaults: ["projectFilter": allProjects, "jumpToSession": false, "toasts": false])
 let board = NSPasteboard.withUniqueName()
 let surface = CommandLine.arguments[1]
@@ -43,6 +50,27 @@ let monitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseUp) { event i
     return event
 }
 
+func checkHoverThenFinish() {
+    guard surface == "toast" else { finish(); return }
+    let toast = delegate.toast
+    delegate.toastQueue = [1]
+    toast.hover(false)
+    toast.hover(true)
+    // Stay hovered past both the old handoff delay and the normal fade.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 2.25) {
+        precondition(toast.panel.isVisible && toast.model.content.style == .copied)
+        let advance = toast.onTimedOut
+        toast.onTimedOut = {
+            toast.onTimedOut = advance
+            advance?()
+            precondition(toast.clipID == 1 && toast.model.content.style == .pending)
+            print("Hover held the confirmation and mouse exit advanced to the next command")
+            finish()
+        }
+        toast.hover(false)
+    }
+}
+
 func finish() {
     let picker = delegate.picker
     let host = delegate.toast.panel.contentView!
@@ -52,6 +80,22 @@ func finish() {
     precondition(delegate.toast.panel.contentView === host)
     delegate.toast.hide()
     print("Host identity preserved through show/hide/show")
+
+    // Closing a copied toast only dismisses its confirmation. New arrivals
+    // must not obscure it, and Option-close still clears the entire burst.
+    delegate.toast.panel.ignoresMouseEvents = true
+    delegate.toastQueue = []
+    delegate.confirmCopy(id, store.row(for: id)!.cmd)
+    delegate.toastQueue = [1, 2]
+    delegate.showNextToast()
+    precondition(delegate.toast.model.content.style == .copied)
+    delegate.toast.dismiss(all: false)
+    precondition(delegate.toast.clipID == 1 && delegate.toastQueue == [1, 2])
+    delegate.toast.dismiss(all: false)
+    precondition(delegate.toast.clipID == 2 && delegate.toastQueue == [2])
+    delegate.toast.dismiss(all: true)
+    precondition(delegate.toastQueue.isEmpty && !delegate.toast.panel.isVisible)
+    print("Copied toast preserved the queue across arrival, single close and dismiss all")
 
     let lock = open(lockURL.path, O_WRONLY)
     precondition(flock(lock, LOCK_EX | LOCK_NB) == 0)
@@ -137,7 +181,7 @@ didWrite = { writing, written in
         let done = latencies.count == sampleCount
         store.queue.async {
             if done {
-                DispatchQueue.main.async { finish() }
+                DispatchQueue.main.async { checkHoverThenFinish() }
             } else {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) { sendClick() }
             }

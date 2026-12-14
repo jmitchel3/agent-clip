@@ -1534,11 +1534,12 @@ final class AppStore {
     func copy(_ id: Int, withCD: Bool = false, activeDir: String? = nil, reviewed: ClipRow? = nil) -> String? {
         guard let row = snapshot.byID[id], row.available,
               reviewed == nil || reviewed === row || reviewed?.matchesReview(row.record) == true else {
-            reportStoreError(StoreError(message: "Clip #\(id) is unavailable or expired."))
+            let label = reviewed?.displayLabel() ?? snapshot.byID[id]?.displayLabel() ?? "@\(id)"
+            reportStoreError(StoreError(message: "Clip \(label) is unavailable or expired."))
             return nil
         }
         if let blocker = groups.blocker(for: row) {
-            reportStoreError(StoreError(message: "Finish or archive #\(blocker.id) before copying this group step."))
+            reportStoreError(StoreError(message: "Finish or archive \(blocker.displayLabel()) before copying this group step."))
             return nil
         }
         let payload = withCD && row.canonicalCWD != activeDir
@@ -1646,9 +1647,10 @@ final class ClickThroughHostingView<V: View>: NSHostingView<V> {
     }
 }
 
-func screenWithMouse() -> NSScreen {
+func screenWithMouse() -> NSScreen? {
+    let screens = NSScreen.screens
     let p = NSEvent.mouseLocation
-    return NSScreen.screens.first { NSMouseInRect(p, $0.frame, false) } ?? NSScreen.main ?? NSScreen.screens[0]
+    return screens.first { NSMouseInRect(p, $0.frame, false) } ?? NSScreen.main ?? screens.first
 }
 
 // MARK: - Picker (⌘⇧C)
@@ -2173,7 +2175,7 @@ final class PickerController: NSObject, NSWindowDelegate {
         let onAnyScreen = NSScreen.screens.contains { $0.visibleFrame.intersects(window.frame) }
         if !hasPositioned || !onAnyScreen {
             let size = NSSize(width: 660, height: 500)
-            let frame = screenWithMouse().visibleFrame
+            guard let frame = screenWithMouse()?.visibleFrame else { return }
             window.setFrame(NSRect(x: frame.midX - size.width / 2, y: frame.maxY - size.height - frame.height * 0.14,
                                    width: size.width, height: size.height), display: true)
             hasPositioned = true
@@ -2211,44 +2213,45 @@ final class PickerController: NSObject, NSWindowDelegate {
     func handle(_ e: NSEvent) -> NSEvent? {
         guard window.isKeyWindow else { return e }
         let items = model.items
-        let mods = e.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let mods = e.modifierFlags.intersection([.command, .option, .control, .shift])
         let activeRow = model.previewRow ?? model.selectedRow
         switch Int(e.keyCode) {
         case kVK_Escape:
             if model.previewID != nil { model.previewID = nil } else { hide() }
-        case kVK_ANSI_W where mods.contains(.command):
+        case kVK_ANSI_W where mods == .command:
             hide()
-        case kVK_Space where model.query.isEmpty && !mods.contains(.command):
+        case kVK_Space where model.query.isEmpty && mods.isEmpty:
             model.togglePreview()
-        case kVK_ANSI_P where mods.contains(.command):
+        case kVK_ANSI_P where mods == .command:
             model.togglePreview()
-        case kVK_ANSI_A where mods.contains(.command) && mods.contains(.shift):
+        case kVK_ANSI_A where mods == [.command, .shift]:
             toggleArchived()
-        case kVK_ANSI_D where mods.contains(.command):
+        case kVK_ANSI_D where mods == .command:
             if let row = activeRow { perform(row, "succeeded") }
-        case kVK_ANSI_F where mods.contains(.command) && mods.contains(.shift):
+        case kVK_ANSI_F where mods == [.command, .shift]:
             if let row = activeRow { perform(row, "failed") }
-        case kVK_ANSI_R where mods.contains(.command):
+        case kVK_ANSI_R where mods == .command:
             if let row = activeRow { perform(row, "queued") }
-        case kVK_ANSI_J where mods.contains(.command):
+        case kVK_ANSI_J where mods == .command:
             if let row = activeRow { jumpToOrigin(row) }
-        case kVK_ANSI_Z where mods.contains(.command) && model.canUndoArchive && (model.query.isEmpty || model.previewID != nil):
+        case kVK_ANSI_Z where mods == .command && model.canUndoArchive && (model.query.isEmpty || model.previewID != nil):
             store.undoArchive()
-        case kVK_DownArrow:
+        case kVK_DownArrow where mods.isEmpty:
             if model.previewID != nil { return e }
             model.selection = min(model.selection + 1, max(items.count - 1, 0))
-        case kVK_UpArrow:
+        case kVK_UpArrow where mods.isEmpty:
             if model.previewID != nil { return e }
             model.selection = max(model.selection - 1, 0)
         case kVK_Tab:
-            if model.previewID != nil { return e }
+            if model.previewID != nil || !(mods.isEmpty || mods == .shift) { return e }
             model.step(mods.contains(.shift) ? -1 : 1)
         case kVK_LeftArrow, kVK_RightArrow:
-            if model.previewID != nil { return e }
+            if model.previewID != nil || !mods.isEmpty { return e }
             // Arrows edit the search text once there is some; otherwise they switch project.
             guard model.query.isEmpty else { return e }
             model.step(Int(e.keyCode) == kVK_RightArrow ? 1 : -1)
         case kVK_Return, kVK_ANSI_KeypadEnter:
+            guard mods.isEmpty || mods == .shift || mods == .option else { return e }
             guard let row = activeRow else { return nil }
             if mods.contains(.option) {
                 perform(row, row.archived ? "restore" : "archive")
@@ -2256,7 +2259,7 @@ final class PickerController: NSObject, NSWindowDelegate {
                 copy(row, withCD: mods.contains(.shift))
             }
         default:
-            if mods.contains(.command), !mods.contains(.shift), let ch = e.charactersIgnoringModifiers, let n = Int(ch), (1...9).contains(n) {
+            if mods == .command, let ch = e.charactersIgnoringModifiers, let n = Int(ch), (1...9).contains(n) {
                 if n - 1 < items.count { copy(items[n - 1]) }
                 return nil
             }
@@ -2466,6 +2469,8 @@ final class ToastController {
     var onClick: (() -> Void)?
     /// Called when the user closes the toast with ✕ (`true` = ⌥-click dismiss all).
     var onDismiss: ((Bool) -> Void)?
+    /// Only the active fade can advance the queue. Hover and drag pause it.
+    var onTimedOut: (() -> Void)?
     var onPreview: ((Int) -> Void)?
     var onCopyWithCD: ((ClipRow) -> Void)?
     var onArchive: ((ClipRow) -> Void)?
@@ -2517,6 +2522,8 @@ final class ToastController {
     }
 
     private func present() {
+        // The last display can disappear during sleep or a dock change.
+        guard let fallback = screenWithMouse() else { return }
         if host == nil {
             let actions = ToastActions(
                 onClose: { [weak self] all in self?.dismiss(all: all) },
@@ -2539,14 +2546,14 @@ final class ToastController {
         let size = host?.fittingSize ?? .zero
         let origin: NSPoint
         if let anchor = customTopLeft {
-            let screen = panel.screen ?? NSScreen.screens.first { $0.frame.contains(anchor) } ?? screenWithMouse()
+            let screen = panel.screen ?? NSScreen.screens.first { $0.frame.contains(anchor) } ?? fallback
             let visible = screen.visibleFrame
             let x = min(max(anchor.x, visible.minX), max(visible.minX, visible.maxX - size.width))
             let y = min(max(anchor.y - size.height, visible.minY), max(visible.minY, visible.maxY - size.height))
             origin = NSPoint(x: x, y: y)
         } else {
             // Keep the top-right corner pinned while updating in place; fresh pending toasts follow the active screen.
-            let screen = (panel.isVisible && model.content.style == .copied) ? (panel.screen ?? screenWithMouse()) : screenWithMouse()
+            let screen = (panel.isVisible && model.content.style == .copied) ? (panel.screen ?? fallback) : fallback
             let frame = screen.visibleFrame
             origin = NSPoint(x: frame.maxX - size.width - 14, y: frame.maxY - size.height - 10)
         }
@@ -2612,6 +2619,7 @@ final class ToastController {
             }, completionHandler: { [weak self] in
                 guard let self, gen == self.generation else { return }
                 self.hide()
+                self.onTimedOut?()
             })
         }
         timer = work
@@ -2651,9 +2659,7 @@ final class ToastController {
     }
 
     func dismiss(all: Bool) {
-        onDismiss?(all)
-        // A single dismissal can synchronously present the next queued clip in the same panel.
-        if all || clipID == nil { hide() }
+        if let onDismiss { onDismiss(all) } else { hide() }
     }
 }
 
@@ -2743,6 +2749,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     init(store: AppStore = AppStore()) {
         self.store = store
         super.init()
+        connectToastActions()
     }
     /// Built on first use so the SwiftUI picker costs nothing until it is opened.
     lazy var picker: PickerController = {
@@ -2757,8 +2764,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var toastQueue: [Int] = []
     var toastIndex = 0
     var activeWaiters: [Int: WaiterInfo] = [:]
-    /// Pending hand-off from a copied toast to the next queued clip.
-    var advanceWork: DispatchWorkItem?
     var watcher: StoreWatcher?
     var readyClipIDs: Set<Int> = []
     /// Most recently active non-Agent-Clip application, so dismissing or clicking a toast returns focus cleanly.
@@ -2834,6 +2839,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    func clearToastQueue() {
+        toastQueue.removeAll()
+        toastIndex = 0
+        toast.hide()
+    }
+
+    private func connectToastActions() {
+        toast.onTimedOut = { [weak self] in self?.showNextToast() }
+        toast.onDismiss = { [weak self] dismissAll in
+            guard let self else { return }
+            if dismissAll {
+                self.clearToastQueue()
+                return
+            }
+            if let current = self.toast.clipID {
+                self.toastQueue.removeAll { $0 == current }
+            }
+            // A confirmation has no pending clip ID. Closing it should
+            // reveal the next queued command, even if the queue just grew.
+            self.toast.hide()
+            self.showNextToast()
+        }
+        toast.onPreview = { [weak self] id in self?.openPreview(id: id) }
+        toast.onCopyWithCD = { [weak self] row in self?.toastCopy(row, withCD: true) }
+        toast.onArchive = { [weak self] row in
+            guard let self, self.store.perform(.archive, ids: [row.id], reviewed: row) else { return }
+            self.toastQueue.removeAll { $0 == row.id }
+            self.showNextToast()
+        }
+        toast.onOutcome = { [weak self] row, state in
+            guard let self else { return }
+            let id = row.id
+            guard self.store.perform(.status(state), ids: [id], reviewed: row) else { return }
+            if self.toastQueue.isEmpty {
+                let display = self.store.rows.first { $0.id == id }?.displayLabel() ?? "#\(id)"
+                let label = state == "succeeded" ? "Marked \(display) done" : "Marked \(display) failed"
+                self.toast.show(.info, title: label, cmd: "")
+            } else {
+                if self.toast.model.content.style == .copied { self.toast.hide() }
+                self.showNextToast()
+            }
+        }
+        toast.onStep = { [weak self] delta in
+            guard let self, !self.toastQueue.isEmpty else { return }
+            let n = self.toastQueue.count
+            self.toastIndex = (self.toastIndex + delta + n) % n
+            self.showNextToast()
+        }
+    }
+
     func applicationDidFinishLaunching(_ note: Notification) {
         onStoreError = { [weak self] message in
             DispatchQueue.main.async { self?.toast.show(.info, title: "Clip action failed", cmd: message) }
@@ -2861,53 +2916,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         watcher = StoreWatcher { [weak self] in self?.store.refresh() }
         resolveActiveProjectAsync { _ in }
-        // ✕ dismisses the current clip (advancing to the next); ⌥-click dismisses the whole burst.
-        toast.onDismiss = { [weak self] dismissAll in
-            guard let self else { return }
-            self.advanceWork?.cancel()
-            self.advanceWork = nil
-            if dismissAll || self.toast.clipID == nil {
-                self.toastQueue.removeAll()
-                self.toastIndex = 0
-                self.toast.clipID = nil
-            } else if let current = self.toast.clipID {
-                self.toastQueue.removeAll { $0 == current }
-                if self.toastQueue.isEmpty {
-                    self.toastIndex = 0
-                    self.toast.clipID = nil
-                } else {
-                    self.toastIndex = min(self.toastIndex, self.toastQueue.count - 1)
-                    self.showNextToast()
-                }
-            }
-        }
-        toast.onPreview = { [weak self] id in self?.openPreview(id: id) }
-        toast.onCopyWithCD = { [weak self] row in self?.toastCopy(row, withCD: true) }
-        toast.onArchive = { [weak self] row in
-            guard let self, self.store.perform(.archive, ids: [row.id], reviewed: row) else { return }
-            self.toastQueue.removeAll { $0 == row.id }
-            self.showNextToast()
-        }
-        toast.onOutcome = { [weak self] row, state in
-            guard let self else { return }
-            let id = row.id
-            self.advanceWork?.cancel()
-            self.advanceWork = nil
-            guard self.store.perform(.status(state), ids: [id], reviewed: row) else { return }
-            if self.toastQueue.isEmpty {
-                let display = self.store.rows.first { $0.id == id }?.displayLabel() ?? "#\(id)"
-                let label = state == "succeeded" ? "Marked \(display) done" : "Marked \(display) failed"
-                self.toast.show(.info, title: label, cmd: "")
-            } else {
-                self.showNextToast()
-            }
-        }
-        toast.onStep = { [weak self] delta in
-            guard let self, !self.toastQueue.isEmpty else { return }
-            let n = self.toastQueue.count
-            self.toastIndex = (self.toastIndex + delta + n) % n
-            self.showNextToast()
-        }
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
         ) { [weak self] note in
@@ -2975,8 +2983,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Expiry or replacement also invalidates actions on a copied toast.
         if !confirmingCopy, let offered = toast.activeRow, toast.model.content.style == .copied,
            store.row(for: offered.id).map({ $0.available && offered.matchesReview($0.record) }) != true {
-            advanceWork?.cancel()
-            advanceWork = nil
             toast.hide()
             showNextToast()
         }
@@ -2992,8 +2998,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Offers the current clip in the burst queue (waited-on clips prioritized, else oldest first).
     func showNextToast() {
         // A copied toast is on screen and will hand over to the next clip itself.
-        guard advanceWork == nil else { return }
+        guard !(toast.panel.isVisible && toast.model.content.style == .copied) else { return }
         guard !toastQueue.isEmpty else {
+            toastIndex = 0
             if toast.clipID != nil { toast.hide() }
             return
         }
@@ -3032,16 +3039,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                    footer: next, row: row, waiterLabel: waiterLabel, extendedHold: extended) { [weak self] in
             if let row { self?.toastCopy(row) }
         }
-        // Show the green confirmation briefly, then move on to the next queued clip.
-        advanceWork?.cancel()
-        advanceWork = nil
-        guard !toastQueue.isEmpty else { return }
-        let work = DispatchWorkItem { [weak self] in
-            self?.advanceWork = nil
-            self?.showNextToast()
-        }
-        advanceWork = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
     }
 
     /// Left click toggles the picker window; right or ⌃-click shows the settings menu.
@@ -3207,7 +3204,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func toggleJump() { jumpEnabled.toggle() }
     @objc func toggleToasts() {
         toastsEnabled.toggle()
-        if !toastsEnabled { toastQueue.removeAll() }
+        if !toastsEnabled { clearToastQueue() }
     }
 
     func archive(_ ids: Set<Int>) {
@@ -3232,8 +3229,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func quit() { NSApp.terminate(nil) }
 }
 
+// A menu bar app has no default Edit menu. Route ordinary text editing
+// shortcuts through the first responder in the search field and preview.
+func applicationMenu() -> NSMenu {
+    let menu = NSMenu()
+    let appMenu = NSMenu(title: "Agent Clip")
+    appMenu.addItem(withTitle: "Quit Agent Clip", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    menu.addItem(withTitle: "Agent Clip", action: nil, keyEquivalent: "").submenu = appMenu
+    let edit = NSMenu(title: "Edit")
+    edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+    edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "z").keyEquivalentModifierMask = [.command, .shift]
+    edit.addItem(.separator())
+    edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+    edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+    edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+    edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+    menu.addItem(withTitle: "Edit", action: nil, keyEquivalent: "").submenu = edit
+    return menu
+}
+
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
+app.mainMenu = applicationMenu()
 let delegate = AppDelegate()
 app.delegate = delegate
 app.run()
