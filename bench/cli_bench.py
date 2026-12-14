@@ -238,19 +238,19 @@ def _bench_operation(
                         f"add did not append a line: expected {fixture.total_clips + 1}, got {actual_lines}"
                     )
             elif op == "ls":
-                if f"#{target_id}" not in out_text:
+                if f"clip-{target_id}" not in out_text and f"#{target_id}" not in out_text:
                     raise RuntimeError(f"ls output missing expected active clip #{target_id}")
             elif op == "show":
                 if f"clip-{target_id}" not in out_text:
                     raise RuntimeError(f"show output missing expected command for #{target_id}")
             elif op == "copy":
-                if not out_text.startswith(f"copied #{target_id}"):
+                if not out_text.startswith("copied ") or (f"#{target_id}" not in out_text and f"-{target_id}" not in out_text):
                     raise RuntimeError(f"copy output unexpected: {out_text!r}")
             elif op == "pull":
                 if "clip-" not in out_text:
                     raise RuntimeError(f"pull output missing command: {out_text!r}")
             elif op == "done":
-                if f"#{target_id}" not in out_text or "succeeded" not in out_text:
+                if (f"#{target_id}" not in out_text and f"-{target_id}" not in out_text) or "succeeded" not in out_text:
                     raise RuntimeError(f"done output unexpected: {out_text!r}")
             elif op == "archive":
                 if "archived 1 clip(s)" not in out_text:

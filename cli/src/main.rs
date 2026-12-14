@@ -12,42 +12,69 @@ use serde::de::IgnoredAny;
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, OpenOptions};
 use std::io::{self, IsTerminal, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 mod herdr;
+mod mcp;
 mod pick;
+mod run;
+mod safety;
+mod waiters;
+mod watch;
+mod workflow;
 
 const USAGE: &str =
-    "usage: agent-clip {add,list,ls,show,copy,pull,pick,archive,mv-project,projects,stats,focus,herdr-sync} ...
+    "usage: agent-clip {add,ls,show,copy,pull,pick,run,edit,next,status,wait,done,failed,requeue,restore,replace,archive,mv-project,projects,stats,focus,herdr-sync,mcp,doctor,completions} ...
 
 Shared clipboard of shell commands that AI agents hand to the user.
 
-  add [-n NOTE] [-p PROJECT] [--cwd DIR] [--agent NAME] [-- CMD...]
+  add [-n NOTE] [-p PROJECT] [--cwd DIR] [--agent NAME] [--group NAME] [--ephemeral] [--ttl DUR] [-- CMD...]
                          add a command (stdin heredoc, or argv after --)
-  list, ls [-p PROJECT] [-a] [-l N] [--json]
+  list, ls [-p PROJECT] [-a] [-l N] [--status S] [--group G] [--agent A] [--search Q] [--json]
                          list clips (-a includes archived)
-  show ID                print a clip's full command
-  copy [ID] [-p PROJECT] copy a clip to the macOS clipboard (default: latest)
-  pull [ID] [-p PROJECT] print newest uncopied clip for this project (used by `ac`)
+  show ID [--meta]       print a clip's full command (or full metadata + command)
+  copy [ID] [-p PROJECT] [--cd]
+                         copy a clip to the macOS clipboard (default: latest)
+  pull [ID] [-p PROJECT] [--cwd DIR] [--group NAME] [--cd] [--json | --with-id | --with-token]
+                         print and mark inserted; defaults to this exact directory
+  next --group NAME [-p PROJECT] [--cwd DIR] [--cd]
+                         hand off the earliest unfinished step in a group
+  run [ID] [-p PROJECT] [--cwd DIR] [--group NAME] [--capture] [--no-cd] [-n NOTE]
+                         interactively review and execute in a PTY, recording outcome & timing
+  edit ID [-n NOTE]      edit a clip in $EDITOR and save as a new revision
+  status ID [--json]     inspect delivery/completion status
+  wait ID [--timeout SECONDS] [--agent NAME] [--json]
+                         event-driven wait for completion (default 30s; timeout exit code 124)
+  done ID [--exit-code N] [--revision N] [--duration-ms N] [-n NOTE] [--edited]
+                         record success (or failure for nonzero exit code)
+  failed ID [--exit-code N] [--revision N] [--duration-ms N] [-n NOTE] [--edited]
+                         record failure (default exit code 1)
+  requeue, retry IDS...  retry a clip, preserving its history
+  restore IDS...         undo archiving without changing completion status
+  replace ID [-n NOTE]   replace from stdin; retain the previous command in history
   pick [-p PROJECT] [--cwd DIR] [--to-pane ID [--keep]] [--herdr]
                          terminal picker; prints the chosen command, or types it
                          into a Herdr pane (--herdr reads the plugin context)
   archive [IDS...] [-p PROJECT] [--copied]
-                         hide clips from the menu (kept in the log)
+                         hide clips from the menu (kept in the log; skips group steps)
   mv-project OLD NEW     retag clips after a repo rename (archived ones too)
   projects [-a]          list projects with clip counts
   stats [-p PROJECT] [-d DAYS] [-t TOP]
                          frequent commands: alias / tooling candidates
-  focus ID               show the herdr pane (or Herdr app terminal) that queued a clip;
-                         prints which: herdr | herdr-app
-  herdr-sync             publish pending counts per herdr space ($clips token);
-                         runs automatically after writes";
+  focus ID [--any]       show the herdr pane/app (or terminal tab with --any) that queued a clip
+  herdr-sync             publish pending counts per herdr space ($clips token)
+  mcp                    run the built-in stdio MCP server (JSON-RPC 2.0)
+  doctor                 check store health, permissions, LaunchAgent, signing, and integrations
+  completions SHELL      print shell completion script (zsh | bash | fish)
+
+Clip numbers reset to #1 each month. ID accepts a display number (55 or #55),
+a compact month ref (2612-55 or 2026-12#55), or a permanent stored ID (@2055).";
 
 fn die(msg: &str) -> ! {
     eprintln!("agent-clip: {msg}");
@@ -98,18 +125,34 @@ impl Drop for Lock {
 }
 
 fn lock(p: &Paths) -> Lock {
-    let _ = fs::create_dir_all(&p.dir);
+    try_lock(p).unwrap_or_else(|e| die(&e))
+}
+
+pub type FileStamp = Option<(u64, u64, Option<SystemTime>)>;
+
+pub fn file_stamp(p: &Path) -> FileStamp {
+    fs::metadata(p).ok().map(|m| (m.ino(), m.len(), m.modified().ok()))
+}
+
+fn try_lock(p: &Paths) -> Result<Lock, String> {
+    if !p.dir.exists() {
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&p.dir)
+            .map_err(|e| format!("cannot create store directory: {e}"))?;
+    }
     let f = OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .mode(0o644)
+        .mode(0o600)
         .open(p.dir.join(".lock"))
-        .unwrap_or_else(|e| die(&format!("cannot open lock: {e}")));
+        .map_err(|e| format!("cannot open lock: {e}"))?;
     if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        die("cannot acquire lock");
+        return Err(format!("cannot acquire lock: {}", io::Error::last_os_error()));
     }
-    Lock(f)
+    Ok(Lock(f))
 }
 
 /// Only the fields the CLI reads; everything else stays in the raw line.
@@ -117,17 +160,56 @@ fn lock(p: &Paths) -> Lock {
 #[serde(default)]
 struct Clip {
     id: Option<i64>,
+    display_id: Option<i64>,
+    period: Option<String>,
     ts: Option<f64>,
     project: Option<String>,
     note: Option<String>,
     cmd: Option<String>,
     copies: Option<Vec<IgnoredAny>>,
     archived: Option<bool>,
+    cwd: Option<String>,
+    worktree: Option<String>,
+    branch: Option<String>,
+    agent: Option<String>,
+    group: Option<String>,
+    status: Option<String>,
+    revision: Option<u64>,
+    sensitive: Option<bool>,
+    ephemeral: Option<bool>,
+    expires_at: Option<f64>,
 }
 
 impl Clip {
     fn id(&self) -> i64 {
         self.id.unwrap_or(-1)
+    }
+    fn display_id(&self) -> i64 {
+        self.display_id.unwrap_or_else(|| self.id())
+    }
+    fn period(&self) -> Option<String> {
+        self.period
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| self.ts.filter(|&t| t > 0.0).map(local_ym))
+    }
+    fn short_id(&self) -> Option<String> {
+        format_short_id(self.display_id(), self.period().as_deref())
+    }
+    fn label(&self, cur_period: &str) -> String {
+        format_clip_label(self.display_id(), self.period().as_deref(), cur_period)
+    }
+    fn label_with_short(&self) -> String {
+        format_label_with_short(self.display_id(), self.period().as_deref())
+    }
+    fn cli_ref(&self, cur_period: &str) -> String {
+        match self.period() {
+            Some(ref p) if p != cur_period => self
+                .short_id()
+                .unwrap_or_else(|| format!("{p}#{}", self.display_id())),
+            _ => self.display_id().to_string(),
+        }
     }
     fn ts(&self) -> f64 {
         self.ts.unwrap_or(0.0)
@@ -139,7 +221,11 @@ impl Clip {
         self.note.as_deref().unwrap_or("")
     }
     fn cmd(&self) -> &str {
-        self.cmd.as_deref().unwrap_or("")
+        if self.is_expired() {
+            "[redacted]"
+        } else {
+            self.cmd.as_deref().unwrap_or("")
+        }
     }
     fn copies(&self) -> usize {
         self.copies.as_ref().map_or(0, Vec::len)
@@ -147,10 +233,330 @@ impl Clip {
     fn archived(&self) -> bool {
         self.archived.unwrap_or(false)
     }
+    fn cwd(&self) -> &str {
+        self.cwd.as_deref().unwrap_or("")
+    }
+    fn worktree(&self) -> &str {
+        self.worktree.as_deref().unwrap_or("")
+    }
+    fn branch(&self) -> &str {
+        self.branch.as_deref().unwrap_or("")
+    }
+    fn agent(&self) -> &str {
+        self.agent.as_deref().unwrap_or("unknown")
+    }
+    fn group(&self) -> Option<&str> {
+        self.group.as_deref().filter(|s| !s.is_empty())
+    }
+    fn state(&self) -> &str {
+        self.status
+            .as_deref()
+            .unwrap_or_else(|| if self.copies() > 0 { "copied" } else { "queued" })
+    }
+    fn pending(&self) -> bool {
+        !self.archived() && self.state() == "queued"
+    }
+    fn revision(&self) -> u64 {
+        self.revision.unwrap_or(0)
+    }
+    fn sensitive(&self) -> bool {
+        self.sensitive.unwrap_or(false)
+    }
+    fn ephemeral(&self) -> bool {
+        self.ephemeral.unwrap_or(false)
+    }
+    fn is_expired(&self) -> bool {
+        self.expires_at.is_some_and(|exp| exp > 0.0 && now() >= exp)
+    }
+}
+
+/// Converts `"2026-12"` -> `"2612"`.
+pub fn period_yymm(period: &str) -> Option<String> {
+    let b = period.as_bytes();
+    if b.len() == 7
+        && b[4] == b'-'
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+    {
+        return Some(format!("{}{}", &period[2..4], &period[5..7]));
+    }
+    None
+}
+
+/// Compact month-qualified clip reference, e.g. `"2612-55"`.
+pub fn format_short_id(display_id: i64, period: Option<&str>) -> Option<String> {
+    period.and_then(period_yymm).map(|yymm| format!("{yymm}-{display_id}"))
+}
+
+/// `#55` for the current month; `2611-55` for earlier months.
+pub fn format_clip_label(display_id: i64, period: Option<&str>, cur_period: &str) -> String {
+    match period {
+        Some(p) if !p.is_empty() && p != cur_period => {
+            format_short_id(display_id, Some(p)).unwrap_or_else(|| format!("#{display_id} · {p}"))
+        }
+        _ => format!("#{display_id}"),
+    }
+}
+
+/// Explicit label that always pairs bare `#55` with its compact code, e.g. `#55 (2612-55)`.
+pub fn format_label_with_short(display_id: i64, period: Option<&str>) -> String {
+    match format_short_id(display_id, period) {
+        Some(short) => format!("#{display_id} ({short})"),
+        None => format!("#{display_id}"),
+    }
+}
+
+fn parse_period_prefix(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    if b.len() == 4 && b.iter().all(u8::is_ascii_digit) {
+        let mm: u32 = s[2..4].parse().ok()?;
+        if (1..=12).contains(&mm) {
+            return Some(format!("20{}-{}", &s[0..2], &s[2..4]));
+        }
+        return None;
+    }
+    if b.len() == 7
+        && b[4] == b'-'
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+    {
+        let mm: u32 = s[5..7].parse().ok()?;
+        if (1..=12).contains(&mm) {
+            return Some(s.to_string());
+        }
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipRef {
+    Canonical(i64),
+    PeriodDisplay(String, i64),
+    DisplayOrCanonical(i64),
+}
+
+impl ClipRef {
+    pub fn parse(ident: &str) -> Option<Self> {
+        let s = ident.trim();
+        if let Some(rest) = s.strip_prefix('@') {
+            return rest.parse::<i64>().ok().map(Self::Canonical);
+        }
+        if let Some((left, right)) = s.split_once('#').or_else(|| s.split_once('/')) {
+            if let Some(period) = parse_period_prefix(left) {
+                if let Ok(n) = right.parse::<i64>() {
+                    return Some(Self::PeriodDisplay(period, n));
+                }
+            }
+        }
+        if let Some((left, right)) = s.rsplit_once('-') {
+            if let Some(period) = parse_period_prefix(left) {
+                if let Ok(n) = right.parse::<i64>() {
+                    if n > 0 {
+                        return Some(Self::PeriodDisplay(period, n));
+                    }
+                }
+            }
+        }
+        let raw = s.strip_prefix('#').unwrap_or(s);
+        raw.parse::<i64>().ok().map(Self::DisplayOrCanonical)
+    }
+}
+
+#[derive(Debug, Default, PartialEq)]
+struct ScannedHeader {
+    id: Option<i64>,
+    display_id: Option<i64>,
+    period: Option<String>,
+    ts: Option<f64>,
+    archived: Option<bool>,
+}
+
+impl ScannedHeader {
+    fn effective_display_id(&self) -> Option<i64> {
+        self.display_id.or(self.id)
+    }
+
+    fn effective_period(&self) -> Option<String> {
+        self.period
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| self.ts.filter(|&t| t > 0.0).map(local_ym))
+    }
+
+    fn matches_ref(&self, r: &ClipRef) -> bool {
+        match r {
+            ClipRef::Canonical(id) => self.id == Some(*id),
+            ClipRef::PeriodDisplay(period, num) => {
+                self.effective_display_id() == Some(*num) && self.effective_period().as_deref() == Some(period.as_str())
+            }
+            ClipRef::DisplayOrCanonical(num) => self.effective_display_id() == Some(*num) || self.id == Some(*num),
+        }
+    }
+}
+
+/// Single-pass scan of top-level JSON `"id"`, `"display_id"`, `"period"`, `"ts"`, and `"archived"`
+/// fields so archived lines can be skipped without full deserialization while still computing
+/// monthly display counters and resolving display/period/canonical references accurately.
+fn scan_top_level(raw: &str) -> ScannedHeader {
+    let b = raw.as_bytes();
+    let n = b.len();
+    let mut i = 0;
+    let skip_ws = |idx: &mut usize| {
+        while *idx < n && matches!(b[*idx], b' ' | b'\t' | b'\n' | b'\r') {
+            *idx += 1;
+        }
+    };
+    let is_delim = |idx: usize| idx == n || matches!(b[idx], b',' | b'}' | b' ' | b'\t' | b'\n' | b'\r');
+    let scan_i64 = |idx: &mut usize| -> Option<i64> {
+        let num_start = *idx;
+        if *idx < n && b[*idx] == b'-' {
+            *idx += 1;
+        }
+        let digits_start = *idx;
+        while *idx < n && b[*idx].is_ascii_digit() {
+            *idx += 1;
+        }
+        if *idx > digits_start && is_delim(*idx) {
+            if let Ok(v) = std::str::from_utf8(&b[num_start..*idx]).unwrap_or("").parse::<i64>() {
+                return Some(v);
+            }
+        }
+        *idx = num_start;
+        None
+    };
+    skip_ws(&mut i);
+    if i >= n || b[i] != b'{' {
+        return ScannedHeader::default();
+    }
+    i += 1;
+    let mut depth: i32 = 1;
+    let mut hdr = ScannedHeader::default();
+    while i < n && depth > 0 {
+        match b[i] {
+            b'"' => {
+                let start = i + 1;
+                i += 1;
+                let mut escaped = false;
+                while i < n {
+                    let c = b[i];
+                    if escaped {
+                        escaped = false;
+                    } else if c == b'\\' {
+                        escaped = true;
+                    } else if c == b'"' {
+                        break;
+                    }
+                    i += 1;
+                }
+                if i >= n {
+                    return ScannedHeader::default();
+                }
+                let key = &b[start..i];
+                i += 1;
+                if depth == 1 {
+                    let saved = i;
+                    skip_ws(&mut i);
+                    if i < n && b[i] == b':' {
+                        i += 1;
+                        skip_ws(&mut i);
+                        if key == b"archived" {
+                            if b[i..].starts_with(b"true") && is_delim(i + 4) {
+                                hdr.archived = Some(true);
+                                i += 4;
+                            } else if b[i..].starts_with(b"false") && is_delim(i + 5) {
+                                hdr.archived = Some(false);
+                                i += 5;
+                            }
+                        } else if key == b"id" {
+                            if let Some(v) = scan_i64(&mut i) {
+                                hdr.id = Some(v);
+                            }
+                        } else if key == b"display_id" {
+                            if let Some(v) = scan_i64(&mut i) {
+                                hdr.display_id = Some(v);
+                            }
+                        } else if key == b"ts" {
+                            let num_start = i;
+                            while i < n && matches!(b[i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+                                i += 1;
+                            }
+                            if i > num_start && is_delim(i) {
+                                if let Ok(v) = std::str::from_utf8(&b[num_start..i]).unwrap_or("").parse::<f64>() {
+                                    if v.is_finite() {
+                                        hdr.ts = Some(v);
+                                    }
+                                }
+                            } else {
+                                i = num_start;
+                            }
+                        } else if key == b"period" && i < n && b[i] == b'"' {
+                            let quote_start = i;
+                            let val_start = i + 1;
+                            i += 1;
+                            let mut has_escape = false;
+                            let mut esc = false;
+                            while i < n {
+                                let c = b[i];
+                                if esc {
+                                    esc = false;
+                                } else if c == b'\\' {
+                                    esc = true;
+                                    has_escape = true;
+                                } else if c == b'"' {
+                                    break;
+                                }
+                                i += 1;
+                            }
+                            if i >= n {
+                                return ScannedHeader::default();
+                            }
+                            let val_end = i;
+                            i += 1;
+                            if !has_escape {
+                                if let Ok(s) = std::str::from_utf8(&b[val_start..val_end]) {
+                                    hdr.period = Some(s.to_string());
+                                }
+                            } else if let Ok(s) = serde_json::from_str::<String>(&raw[quote_start..=val_end]) {
+                                hdr.period = Some(s);
+                            }
+                        }
+                    } else {
+                        i = saved;
+                    }
+                }
+            }
+            b'{' | b'[' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' | b']' => {
+                depth -= 1;
+                i += 1;
+            }
+            _ => i += 1,
+        }
+    }
+    if depth == 0 {
+        hdr
+    } else {
+        ScannedHeader::default()
+    }
+}
+
+enum LoadMode {
+    All,
+    ActiveOnly,
+    Refs(Vec<ClipRef>),
+    ActiveAndRefs(Vec<ClipRef>),
 }
 
 struct Entry {
     raw: String,
+    id: Option<i64>,
+    display_id: Option<i64>,
+    period: Option<String>,
+    ts: Option<f64>,
     clip: Option<Clip>,
 }
 
@@ -161,7 +567,59 @@ struct Store {
 
 impl Store {
     fn load(p: &Paths) -> Store {
-        let bytes = fs::read(&p.store).unwrap_or_default();
+        Self::try_load(p).unwrap_or_else(|e| die(&e))
+    }
+
+    fn load_active(p: &Paths) -> Store {
+        Self::try_load_mode(p, LoadMode::ActiveOnly).unwrap_or_else(|e| die(&e))
+    }
+
+    fn try_load_active(p: &Paths) -> Result<Store, String> {
+        Self::try_load_mode(p, LoadMode::ActiveOnly)
+    }
+
+    fn load_for_ids(p: &Paths, ids: &[&str]) -> Store {
+        Self::try_load_for_ids(p, ids).unwrap_or_else(|e| die(&e))
+    }
+
+    fn try_load_for_ids(p: &Paths, ids: &[&str]) -> Result<Store, String> {
+        let parsed: Vec<ClipRef> = ids.iter().filter_map(|s| ClipRef::parse(s)).collect();
+        if parsed.len() != ids.len() {
+            return Self::try_load(p);
+        }
+        Self::try_load_mode(p, LoadMode::Refs(parsed))
+    }
+
+    fn load_active_and_ids(p: &Paths, ids: &[&str]) -> Store {
+        let parsed: Vec<ClipRef> = ids.iter().filter_map(|s| ClipRef::parse(s)).collect();
+        if parsed.len() != ids.len() {
+            return Self::load(p);
+        }
+        Self::try_load_mode(p, LoadMode::ActiveAndRefs(parsed)).unwrap_or_else(|e| die(&e))
+    }
+
+    fn try_load_for_canonical_id(p: &Paths, id: i64) -> Result<Store, String> {
+        Self::try_load_mode(p, LoadMode::Refs(vec![ClipRef::Canonical(id)]))
+    }
+
+    fn load_for_canonical_id(p: &Paths, id: i64) -> Store {
+        Self::try_load_for_canonical_id(p, id).unwrap_or_else(|e| die(&e))
+    }
+
+    fn load_active_and_canonical_id(p: &Paths, id: i64) -> Store {
+        Self::try_load_mode(p, LoadMode::ActiveAndRefs(vec![ClipRef::Canonical(id)])).unwrap_or_else(|e| die(&e))
+    }
+
+    fn try_load(p: &Paths) -> Result<Store, String> {
+        Self::try_load_mode(p, LoadMode::All)
+    }
+
+    fn try_load_mode(p: &Paths, mode: LoadMode) -> Result<Store, String> {
+        let bytes = match fs::read(&p.store) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => return Err(format!("cannot read store: {e}")),
+        };
         let entries = bytes
             .split(|&b| b == b'\n')
             .filter_map(|line| {
@@ -169,14 +627,72 @@ impl Store {
                 if raw.is_empty() {
                     return None;
                 }
-                let clip = serde_json::from_str::<Clip>(&raw).ok().filter(|c| c.id.is_some());
-                Some(Entry { raw, clip })
+                let scanned = match mode {
+                    LoadMode::All => ScannedHeader::default(),
+                    _ => scan_top_level(&raw),
+                };
+                let should_parse = match &mode {
+                    LoadMode::All => true,
+                    LoadMode::ActiveOnly => scanned.archived != Some(true),
+                    LoadMode::Refs(want) => want.iter().any(|r| scanned.matches_ref(r)),
+                    LoadMode::ActiveAndRefs(want) => {
+                        scanned.archived != Some(true) || want.iter().any(|r| scanned.matches_ref(r))
+                    }
+                };
+                let clip = if should_parse {
+                    serde_json::from_str::<Clip>(&raw).ok().filter(|c| c.id.is_some())
+                } else {
+                    None
+                };
+                let id = clip.as_ref().and_then(|c| c.id).or(scanned.id);
+                let display_id = clip.as_ref().and_then(|c| c.display_id).or(scanned.display_id);
+                let period = clip
+                    .as_ref()
+                    .and_then(|c| c.period.as_deref().filter(|s| !s.is_empty()).map(String::from))
+                    .or(scanned.period);
+                let ts = clip.as_ref().and_then(|c| c.ts).or(scanned.ts);
+                Some(Entry {
+                    raw,
+                    id,
+                    display_id,
+                    period,
+                    ts,
+                    clip,
+                })
             })
             .collect();
-        Store {
+        Ok(Store {
             entries,
             ends_with_newline: bytes.last().is_none_or(|&b| b == b'\n'),
-        }
+        })
+    }
+
+    fn max_id(&self) -> i64 {
+        self.entries
+            .iter()
+            .filter_map(|e| e.id.or_else(|| e.clip.as_ref().and_then(|c| c.id)))
+            .max()
+            .unwrap_or(0)
+    }
+
+    fn max_display_id_for_period(&self, period: &str) -> i64 {
+        self.entries
+            .iter()
+            .filter_map(|e| {
+                let eff_period = e
+                    .period
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(String::from)
+                    .or_else(|| e.ts.filter(|&t| t > 0.0).map(local_ym));
+                if eff_period.as_deref() == Some(period) {
+                    e.display_id.or(e.id)
+                } else {
+                    None
+                }
+            })
+            .max()
+            .unwrap_or(0)
     }
 
     /// Parsed clips with their entry index, in file order.
@@ -187,10 +703,39 @@ impl Store {
             .filter_map(|(i, e)| e.clip.as_ref().map(|c| (i, c)))
     }
 
+    fn find_canonical(&self, id: i64) -> Option<usize> {
+        self.clips().find(|(_, c)| c.id() == id).map(|(i, _)| i)
+    }
+
+    fn try_find(&self, ident: &str) -> Option<usize> {
+        let parsed = ClipRef::parse(ident)?;
+        match parsed {
+            ClipRef::Canonical(id) => self.find_canonical(id),
+            ClipRef::PeriodDisplay(period, num) => self
+                .clips()
+                .rev()
+                .find(|(_, c)| c.display_id() == num && c.period().as_deref() == Some(period.as_str()))
+                .map(|(i, _)| i),
+            ClipRef::DisplayOrCanonical(num) => {
+                // Prefer newest unarchived clip matching display_id, then newest archived
+                // clip matching display_id, then fall back to the permanent canonical ID.
+                if let Some((i, _)) = self
+                    .clips()
+                    .rev()
+                    .find(|(_, c)| c.display_id() == num && !c.archived())
+                {
+                    return Some(i);
+                }
+                if let Some((i, _)) = self.clips().rev().find(|(_, c)| c.display_id() == num) {
+                    return Some(i);
+                }
+                self.find_canonical(num)
+            }
+        }
+    }
+
     fn find(&self, ident: &str) -> usize {
-        self.clips()
-            .find(|(_, c)| c.id().to_string() == ident)
-            .map(|(i, _)| i)
+        self.try_find(ident)
             .unwrap_or_else(|| die(&format!("no clip with id {ident}")))
     }
 
@@ -208,31 +753,72 @@ impl Store {
         if let Some(obj) = v.as_object_mut() {
             f(obj);
             let raw = serde_json::to_string(&v).unwrap();
-            self.entries[i].clip = serde_json::from_str(&raw).ok();
+            let clip: Option<Clip> = serde_json::from_value(v).ok();
+            self.entries[i].id = clip.as_ref().and_then(|c| c.id).or(self.entries[i].id);
+            self.entries[i].display_id = clip
+                .as_ref()
+                .and_then(|c| c.display_id)
+                .or(self.entries[i].display_id);
+            self.entries[i].period = clip
+                .as_ref()
+                .and_then(|c| c.period.as_deref().filter(|s| !s.is_empty()).map(String::from))
+                .or_else(|| self.entries[i].period.clone());
+            self.entries[i].ts = clip.as_ref().and_then(|c| c.ts).or(self.entries[i].ts);
+            self.entries[i].clip = clip;
             self.entries[i].raw = raw;
         }
     }
 
     fn record_copy(&mut self, i: usize) {
+        self.record_delivery(i, "copied");
+    }
+
+    fn record_delivery(&mut self, i: usize, state: &str) {
         let ts = now();
-        self.modify(i, |o| match o.get_mut("copies").and_then(Value::as_array_mut) {
-            Some(a) => a.push(json!(ts)),
-            None => {
-                o.insert("copies".into(), json!([ts]));
+        let prior = self.clip(i).state().to_string();
+        let terminal = matches!(prior.as_str(), "succeeded" | "failed");
+        let next = if terminal { prior.as_str() } else { state };
+        self.modify(i, |o| {
+            match o.get_mut("copies").and_then(Value::as_array_mut) {
+                Some(a) => a.push(json!(ts)),
+                None => {
+                    o.insert("copies".into(), json!([ts]));
+                }
             }
+            if !terminal {
+                o.insert("status".into(), json!(state));
+            }
+            o.insert("updated_at".into(), json!(ts));
+            workflow::event_transition(o, state, &prior, next, ts);
         });
     }
 
     fn save(&self, p: &Paths) {
+        self.try_save(p).unwrap_or_else(|e| die(&e));
+    }
+
+    fn try_save(&self, p: &Paths) -> Result<(), String> {
         let mut buf = String::with_capacity(self.entries.iter().map(|e| e.raw.len() + 1).sum());
         for e in &self.entries {
             buf.push_str(&e.raw);
             buf.push('\n');
         }
-        let tmp = p.dir.join("clips.tmp");
-        if let Err(e) = fs::write(&tmp, buf).and_then(|_| fs::rename(&tmp, &p.store)) {
-            die(&format!("cannot write store: {e}"));
+        let tmp = p.dir.join(format!("clips.{}.tmp", std::process::id()));
+        let res = OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&tmp)
+            .and_then(|mut f| {
+                f.write_all(buf.as_bytes())?;
+                f.sync_all()
+            })
+            .and_then(|_| fs::rename(&tmp, &p.store));
+        if res.is_err() {
+            let _ = fs::remove_file(&tmp);
         }
+        res.map_err(|e| format!("cannot write store: {e}"))
     }
 
     fn append(&self, p: &Paths, line: &str) {
@@ -240,6 +826,7 @@ impl Store {
         let res = OpenOptions::new()
             .create(true)
             .append(true)
+            .mode(0o600)
             .open(&p.store)
             .and_then(|mut f| f.write_all(format!("{sep}{line}\n").as_bytes()));
         if let Err(e) = res {
@@ -250,42 +837,94 @@ impl Store {
 
 // MARK: - Detection
 
-/// Git repo name (worktrees resolve to the main repo), else the folder name. Same answer as
-/// `git rev-parse --git-common-dir`, read straight from .git so no git process is spawned.
-fn detect_project(cwd: &Path) -> String {
-    let mut dir = Some(cwd);
-    while let Some(d) = dir {
-        let dotgit = d.join(".git");
-        if let Ok(meta) = fs::metadata(&dotgit) {
-            let common = if meta.is_dir() {
-                dotgit.join("HEAD").exists().then(|| dotgit.clone())
-            } else {
-                gitfile_common_dir(&dotgit, d)
-            };
-            if let Some(c) = common {
-                let c = fs::canonicalize(&c).unwrap_or(c);
-                if let Some(name) = c.parent().and_then(Path::file_name) {
-                    return name.to_string_lossy().into_owned();
+/// Absolute identity for a working directory. Normalize missing paths lexically too, so
+/// an archived clip remains addressable after its worktree has been removed.
+fn directory_identity(path: &Path) -> String {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(path)
+    };
+    let resolved = fs::canonicalize(&absolute).unwrap_or_else(|_| {
+        let mut out = PathBuf::new();
+        for part in absolute.components() {
+            match part {
+                std::path::Component::ParentDir => {
+                    out.pop();
                 }
+                std::path::Component::CurDir => {}
+                _ => out.push(part.as_os_str()),
             }
         }
-        dir = d.parent();
-    }
-    cwd.file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "misc".into())
+        out
+    });
+    resolved.to_string_lossy().into_owned()
 }
 
-fn gitfile_common_dir(dotgit: &Path, base: &Path) -> Option<PathBuf> {
-    let text = fs::read_to_string(dotgit).ok()?;
-    let gitdir = base.join(text.trim_end().strip_prefix("gitdir:")?.trim());
-    if !gitdir.join("HEAD").exists() {
-        return None;
+fn same_directory(left: &str, right: &str) -> bool {
+    if left.is_empty() || right.is_empty() {
+        return left == right;
     }
-    Some(match fs::read_to_string(gitdir.join("commondir")) {
-        Ok(c) => gitdir.join(c.trim_end_matches(['\n', '\r'])),
-        Err(_) => gitdir,
-    })
+    directory_identity(Path::new(left)) == directory_identity(Path::new(right))
+}
+
+/// Project name derived from git common dir:
+/// - `.../my-app/.git` -> `my-app`
+/// - `.../my-app.git` (bare repo worktree) -> `my-app`
+/// - `.../.git/modules/sub-lib` (submodule) -> `sub-lib`
+fn project_name_from_common(common: &Path) -> Option<String> {
+    let c = fs::canonicalize(common).unwrap_or_else(|_| common.to_path_buf());
+    let name = c.file_name()?.to_string_lossy();
+    if name == ".git" {
+        return c.parent()?.file_name().map(|n| n.to_string_lossy().into_owned());
+    }
+    let stripped = name.strip_suffix(".git").filter(|s| !s.is_empty()).unwrap_or(&name);
+    Some(stripped.to_string())
+}
+
+/// Single-pass repository detection: returns `(project, repo, worktree, branch)`.
+fn git_context(cwd: &Path) -> (String, String, String, String) {
+    for dir in cwd.ancestors() {
+        let dotgit = dir.join(".git");
+        let Ok(meta) = fs::metadata(&dotgit) else { continue };
+        let (gitdir, common) = if meta.is_dir() {
+            (dotgit.clone(), Some(dotgit))
+        } else {
+            let Ok(text) = fs::read_to_string(&dotgit) else { continue };
+            let Some(path) = text.trim().strip_prefix("gitdir:") else { continue };
+            let gd = dir.join(path.trim());
+            let common = Some(match fs::read_to_string(gd.join("commondir")) {
+                Ok(c) => gd.join(c.trim_end_matches(['\n', '\r'])),
+                Err(_) => gd.clone(),
+            });
+            (gd, common)
+        };
+        let Ok(head) = fs::read_to_string(gitdir.join("HEAD")) else { continue };
+        let Some(common) = common else { continue };
+        let project = project_name_from_common(&common).unwrap_or_else(|| {
+            dir.file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "misc".into())
+        });
+        let branch = head
+            .trim()
+            .strip_prefix("ref: refs/heads/")
+            .map(String::from)
+            .unwrap_or_else(|| format!("detached:{}", head.trim().chars().take(12).collect::<String>()));
+        return (project, directory_identity(&common), directory_identity(dir), branch);
+    }
+    let dir = directory_identity(cwd);
+    let project = cwd
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "misc".into());
+    (project, dir.clone(), dir, String::new())
+}
+
+/// Git repo name (worktrees and bare worktrees resolve to the main repo), else the folder name.
+/// Read straight from .git so no git process is spawned.
+fn detect_project(cwd: &Path) -> String {
+    git_context(cwd).0
 }
 
 fn detect_agent() -> &'static str {
@@ -296,18 +935,46 @@ fn detect_agent() -> &'static str {
     let keys: Vec<String> = std::env::vars_os()
         .map(|(k, _)| k.to_string_lossy().into_owned())
         .collect();
-    if keys.iter().any(|k| k.starts_with("CODEX_")) {
-        return "codex";
-    }
-    if keys.iter().any(|k| k.starts_with("GROK_")) {
-        return "grok";
+    for (prefix, name) in [
+        ("CODEX_", "codex"),
+        ("GROK_", "grok"),
+        ("ANTIGRAVITY_", "antigravity"),
+        ("CURSOR_", "cursor"),
+        ("GEMINI_", "gemini"),
+        ("OPENCODE_", "opencode"),
+        ("AIDER_", "aider"),
+        ("WINDSURF_", "windsurf"),
+        ("CLINE_", "cline"),
+        ("AMP_", "amp"),
+        ("COPILOT_", "copilot"),
+    ] {
+        if keys.iter().any(|k| k.starts_with(prefix)) {
+            return name;
+        }
     }
     "unknown"
 }
 
+fn detect_session_id() -> Option<String> {
+    for key in [
+        "CLAUDE_SESSION_ID",
+        "CODEX_THREAD_ID",
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "GEMINI_SESSION_ID",
+        "OPENCODE_SESSION_ID",
+        "CURSOR_SESSION_ID",
+    ] {
+        if let Ok(v) = std::env::var(key) {
+            if !v.is_empty() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
 /// Where the queuing agent runs, so the app can bring that terminal forward: its herdr pane or
-/// Herdr app terminal, and
-/// the tty of the nearest ancestor that has one (agents run tool commands without a terminal).
+/// Herdr app terminal, optional agent session ID, and the tty of the nearest ancestor that has one.
 fn origin() -> Map<String, Value> {
     let mut m = Map::new();
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
@@ -320,6 +987,9 @@ fn origin() -> Map<String, Value> {
     // Herdr's desktop app (herdr-core terminals).
     if let Some(term) = env("HC_TERMINAL_ID") {
         m.insert("hc_terminal".into(), term.into());
+    }
+    if let Some(session) = detect_session_id() {
+        m.insert("session_id".into(), session.into());
     }
     if let Some(tty) = ancestor_tty() {
         m.insert("tty".into(), tty.into());
@@ -622,6 +1292,17 @@ impl Tally {
     }
 }
 
+fn local_ym(ts: f64) -> String {
+    let t = ts as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&t, &mut tm) };
+    format!("{:04}-{:02}", tm.tm_year + 1900, tm.tm_mon + 1)
+}
+
+pub fn current_period() -> String {
+    local_ym(now())
+}
+
 fn local_mdhm(ts: f64) -> String {
     let t = ts as libc::time_t;
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
@@ -744,10 +1425,218 @@ fn visible<'a>(s: &'a Store, all: bool, project: Option<&'a str>) -> Vec<(usize,
         .collect()
 }
 
+/// Precomputed earliest unfinished clip ID per `(project, group, canonical_cwd)` so
+/// checking readiness across all clips is O(N) instead of O(N²) canonicalizations.
+struct GroupBlockers {
+    earliest: HashMap<(String, String, String), i64>,
+    canon: HashMap<String, String>,
+}
+
+impl GroupBlockers {
+    fn new(store: &Store) -> Self {
+        let mut earliest: HashMap<(String, String, String), i64> = HashMap::new();
+        let mut canon: HashMap<String, String> = HashMap::new();
+        for (_, c) in store.clips() {
+            let Some(group) = c.group() else { continue };
+            let cwd = canon
+                .entry(c.cwd().to_string())
+                .or_insert_with(|| {
+                    if c.cwd().is_empty() {
+                        String::new()
+                    } else {
+                        directory_identity(Path::new(c.cwd()))
+                    }
+                })
+                .clone();
+            if c.archived() || c.state() == "succeeded" {
+                continue;
+            }
+            let key = (c.project().to_string(), group.to_string(), cwd);
+            earliest
+                .entry(key)
+                .and_modify(|id| *id = (*id).min(c.id()))
+                .or_insert(c.id());
+        }
+        Self { earliest, canon }
+    }
+
+    fn is_ready(&self, clip: &Clip) -> bool {
+        let Some(group) = clip.group() else { return true };
+        let cwd = self.canon.get(clip.cwd()).cloned().unwrap_or_else(|| {
+            if clip.cwd().is_empty() {
+                String::new()
+            } else {
+                directory_identity(Path::new(clip.cwd()))
+            }
+        });
+        self.earliest
+            .get(&(clip.project().to_string(), group.to_string(), cwd))
+            .is_none_or(|&min_id| min_id >= clip.id())
+    }
+}
+
+/// A named sequence is local to its project and exact working directory. Archiving
+/// a step deliberately skips it; delivery alone never completes a prerequisite.
+fn group_ready(store: &Store, clip: &Clip) -> bool {
+    let Some(group) = clip.group() else { return true };
+    let target_cwd = if clip.cwd().is_empty() {
+        String::new()
+    } else {
+        directory_identity(Path::new(clip.cwd()))
+    };
+    let mut canon: HashMap<&str, String> = HashMap::new();
+    !store.clips().any(|(_, prior)| {
+        if prior.id() >= clip.id()
+            || prior.archived()
+            || prior.state() == "succeeded"
+            || prior.project() != clip.project()
+            || prior.group() != Some(group)
+        {
+            return false;
+        }
+        let prior_cwd = canon.entry(prior.cwd()).or_insert_with(|| {
+            if prior.cwd().is_empty() {
+                String::new()
+            } else {
+                directory_identity(Path::new(prior.cwd()))
+            }
+        });
+        prior_cwd == &target_cwd
+    })
+}
+
+fn require_ready(store: &Store, index: usize) {
+    if store.clip(index).archived() {
+        die("clip is archived; restore it before handing it off");
+    }
+    if !group_ready(store, store.clip(index)) {
+        die("an earlier group step is unfinished; mark it done or archive it before continuing");
+    }
+}
+
+fn wrap_with_cd(cmd: &str, clip_cwd: &str, current_cwd: &str) -> String {
+    if clip_cwd.is_empty() || same_directory(clip_cwd, current_cwd) {
+        return cmd.to_string();
+    }
+    if cmd.contains('\n') {
+        format!("cd {}\n{cmd}", sh_quote(clip_cwd))
+    } else {
+        format!("cd {} && {cmd}", sh_quote(clip_cwd))
+    }
+}
+
+pub struct AddOptions {
+    pub cmd: String,
+    pub note: String,
+    pub project: Option<String>,
+    pub cwd: PathBuf,
+    pub agent: Option<String>,
+    pub group: Option<String>,
+    pub ephemeral: bool,
+    pub expires_at: Option<f64>,
+}
+
+pub struct AddedClip {
+    pub id: i64,
+    pub display_id: i64,
+    pub period: String,
+    pub project: String,
+    pub already_queued: bool,
+    pub safety: safety::SafetyReport,
+}
+
+pub fn add_clip_record(opts: AddOptions) -> Result<AddedClip, String> {
+    let run_dir = PathBuf::from(directory_identity(&opts.cwd));
+    let (detected_project, repo, worktree, branch) = git_context(&run_dir);
+    let project = opts.project.unwrap_or(detected_project);
+    let cwd = run_dir.to_string_lossy().into_owned();
+    let report = safety::analyze(&opts.cmd);
+
+    let p = paths();
+    let _lock = try_lock(&p)?;
+    let store = Store::try_load_active(&p)?;
+    let ts = now();
+    let period = local_ym(ts);
+    if let Some((_, dup)) = store.clips().rev().find(|(_, c)| {
+        c.pending()
+            && c.project() == project
+            && c.cmd() == opts.cmd
+            && c.group() == opts.group.as_deref()
+            && same_directory(c.cwd(), &cwd)
+    }) {
+        return Ok(AddedClip {
+            id: dup.id(),
+            display_id: dup.display_id(),
+            period: dup.period().unwrap_or(period),
+            project,
+            already_queued: true,
+            safety: report,
+        });
+    }
+    let id = store.max_id() + 1;
+    let display_id = store.max_display_id_for_period(&period) + 1;
+    let agent = opts
+        .agent
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| detect_agent().to_string());
+    let mut clip = json!({
+        "id": id,
+        "display_id": display_id,
+        "period": period,
+        "ts": ts,
+        "project": project,
+        "cwd": cwd,
+        "repo": repo,
+        "worktree": worktree,
+        "branch": branch,
+        "agent": agent,
+        "note": opts.note,
+        "cmd": opts.cmd,
+        "copies": [],
+        "archived": false,
+        "status": "queued",
+        "revision": 0,
+    });
+    if let Some(group) = opts.group {
+        clip["group"] = json!(group);
+    }
+    if report.risk != safety::RiskLevel::None {
+        clip["risk"] = json!(report.risk.as_str());
+    }
+    if report.sensitive {
+        clip["sensitive"] = json!(true);
+    }
+    if opts.ephemeral {
+        clip["ephemeral"] = json!(true);
+    }
+    if let Some(exp) = opts.expires_at {
+        clip["expires_at"] = json!(exp);
+    }
+    workflow::event(clip.as_object_mut().unwrap(), "queued");
+    clip.as_object_mut().unwrap().append(&mut origin());
+    store.append(&p, &serde_json::to_string(&clip).unwrap());
+    Ok(AddedClip {
+        id,
+        display_id,
+        period,
+        project,
+        already_queued: false,
+        safety: report,
+    })
+}
+
 fn cmd_add(args: &[String]) {
     let a = parse(
         args,
-        &[("n", "note", true), PROJECT, ("", "cwd", true), ("", "agent", true)],
+        &[
+            ("n", "note", true),
+            PROJECT,
+            ("", "cwd", true),
+            ("", "agent", true),
+            ("", "group", true),
+            ("", "ephemeral", false),
+            ("", "ttl", true),
+        ],
         true,
     );
     let cmd = if !a.pos.is_empty() {
@@ -767,171 +1656,420 @@ fn cmd_add(args: &[String]) {
     }
     let cwd = std::env::current_dir().unwrap_or_default();
     let run_dir = a.val("cwd").map_or(cwd.clone(), |d| cwd.join(d));
-    let project = a.val("project").map_or_else(|| detect_project(&run_dir), String::from);
-
-    let p = paths();
-    let _lock = lock(&p);
-    let store = Store::load(&p);
-    // An identical command still waiting in the same project is the same request; don't queue it twice.
-    if let Some((_, dup)) = store
-        .clips()
-        .rev()
-        .find(|(_, c)| !c.archived() && c.copies() == 0 && c.project() == project && c.cmd() == cmd)
-    {
-        emit(&format!(
-            "agent-clip #{} [{project}] {} (already queued)\n",
-            dup.id(),
-            first_line(cmd, 70)
-        ));
-        return;
+    let group = a.val("group").map(str::trim);
+    if group == Some("") {
+        usage_error("--group must not be empty");
     }
-    let id = store.clips().map(|(_, c)| c.id()).max().unwrap_or(0) + 1;
-    let agent = a
-        .val("agent")
-        .filter(|s| !s.is_empty())
-        .map_or_else(|| detect_agent().to_string(), String::from);
-    let mut clip = json!({
-        "id": id,
-        "ts": now(),
-        "project": project,
-        "cwd": a.val("cwd").map_or_else(|| cwd.to_string_lossy().into_owned(), String::from),
-        "agent": agent,
-        "note": a.val("note").unwrap_or(""),
-        "cmd": cmd,
-        "copies": [],
-        "archived": false,
+    let expires_at = a.val("ttl").map(|spec| {
+        let secs = safety::parse_duration_secs(spec).unwrap_or_else(|e| usage_error(&e));
+        now() + secs
     });
-    clip.as_object_mut().unwrap().append(&mut origin());
-    store.append(&p, &serde_json::to_string(&clip).unwrap());
-    emit(&format!("agent-clip #{id} [{project}] {}\n", first_line(cmd, 70)));
+
+    let added = add_clip_record(AddOptions {
+        cmd: cmd.to_string(),
+        note: a.val("note").unwrap_or("").to_string(),
+        project: a.val("project").map(String::from),
+        cwd: run_dir,
+        agent: a.val("agent").map(String::from),
+        group: group.map(String::from),
+        ephemeral: a.flag("ephemeral"),
+        expires_at,
+    })
+    .unwrap_or_else(|e| die(&e));
+
+    let cur_period = current_period();
+    let label = format_clip_label(added.display_id, Some(&added.period), &cur_period);
+    let suffix = if added.already_queued { " (already queued)" } else { "" };
+    emit(&format!(
+        "agent-clip {label} [{}] {}{suffix}\n",
+        added.project,
+        first_line(cmd, 70)
+    ));
 }
 
 fn cmd_list(args: &[String]) {
     let a = parse(
         args,
-        &[PROJECT, ("a", "all", false), ("l", "limit", true), ("", "json", false)],
+        &[
+            PROJECT,
+            ("a", "all", false),
+            ("l", "limit", true),
+            ("", "status", true),
+            ("", "group", true),
+            ("", "agent", true),
+            ("q", "search", true),
+            ("", "json", false),
+        ],
         false,
     );
     a.max_pos(0);
     let limit = a.int("limit", 30);
-    let s = Store::load(&paths());
-    let shown = visible(&s, a.flag("all"), a.val("project"));
+    let p = paths();
+    let s = if a.flag("all") {
+        Store::load(&p)
+    } else {
+        Store::load_active(&p)
+    };
+    let active_waiters = waiters::active_waiters(&p.dir);
+    let search_q = a.val("search").map(str::to_lowercase);
+    let shown: Vec<_> = visible(&s, a.flag("all"), a.val("project"))
+        .into_iter()
+        .filter(|(_, c)| a.val("status").is_none_or(|st| c.state() == st))
+        .filter(|(_, c)| a.val("group").is_none_or(|g| c.group() == Some(g)))
+        .filter(|(_, c)| a.val("agent").is_none_or(|ag| c.agent() == ag))
+        .filter(|(_, c)| {
+            search_q.as_ref().is_none_or(|q| {
+                let hay = format!(
+                    "{} {} {} {} {}",
+                    c.cmd(),
+                    c.note(),
+                    c.project(),
+                    c.cwd(),
+                    c.group().unwrap_or("")
+                )
+                .to_lowercase();
+                q.split_whitespace().all(|tok| hay.contains(tok))
+            })
+        })
+        .collect();
     let shown = &shown[tail_start(shown.len(), limit)..];
     if a.flag("json") {
-        let vals: Vec<Value> = shown.iter().map(|&(i, _)| s.value(i)).collect();
+        let vals: Vec<Value> = shown
+            .iter()
+            .map(|&(i, c)| {
+                let mut v = s.value(i);
+                if v.get("display_id").is_none() {
+                    v["display_id"] = json!(c.display_id());
+                }
+                if v.get("period").is_none() {
+                    if let Some(period) = c.period() {
+                        v["period"] = json!(period);
+                    }
+                }
+                if let Some(short) = c.short_id() {
+                    v["short_id"] = json!(short);
+                }
+                v
+            })
+            .collect();
         emit(&(serde_json::to_string_pretty(&vals).unwrap() + "\n"));
         return;
     }
+    let cur_period = current_period();
     let mut out = String::new();
     for (_, c) in shown {
         let mark = if c.archived() {
             "x"
-        } else if c.copies() > 0 {
-            "✓"
+        } else if active_waiters.contains_key(&c.id()) {
+            "⏳"
         } else {
-            "•"
+            match c.state() {
+                "succeeded" => "✓",
+                "failed" => "!",
+                "copied" | "inserted" => "→",
+                _ => "•",
+            }
         };
         let note = if c.note().is_empty() {
             String::new()
         } else {
             format!("  ({})", c.note())
         };
+        let id_col = match c.period() {
+            Some(ref period) if period != &cur_period => {
+                format!("{:<7}", c.label(&cur_period))
+            }
+            _ => format!("#{:<4}", c.display_id()),
+        };
         out += &format!(
-            "{mark} #{:<4} {}  [{}] {}{note}\n",
-            c.id(),
+            "{mark} {id_col} {}  [{}] {}{note}  ({})\n",
             local_mdhm(c.ts()),
             c.project(),
-            first_line(c.cmd(), 70)
+            first_line(c.cmd(), 70),
+            c.state()
         );
     }
     emit(&out);
 }
 
 fn cmd_show(args: &[String]) {
-    let a = parse(args, &[], false);
+    let a = parse(args, &[("m", "meta", false)], false);
     a.max_pos(1);
     let Some(id) = a.pos.first() else {
         usage_error("the following arguments are required: id")
     };
-    let s = Store::load(&paths());
-    emit(&format!("{}\n", s.clip(s.find(id)).cmd()));
+    let p = paths();
+    let s = Store::load_for_ids(&p, &[id]);
+    let i = s.find(id);
+    let c = s.clip(i);
+    if !a.flag("meta") {
+        emit(&format!("{}\n", c.cmd()));
+        return;
+    }
+    let cur_period = current_period();
+    let val = s.value(i);
+    let report = safety::analyze(c.cmd());
+    let mut out = format!(
+        "{} [{}] ({}{})\n",
+        c.label(&cur_period),
+        c.project(),
+        c.state(),
+        if c.archived() { ", archived" } else { "" }
+    );
+    match c.short_id() {
+        Some(short) => out += &format!("  Ref:      {short} (@{})\n", c.id()),
+        None => out += &format!("  Stored:   @{}\n", c.id()),
+    }
+    out += &format!("  Queued:   {}\n", local_mdhm(c.ts()));
+    out += &format!("  Agent:    {}\n", c.agent());
+    if !c.cwd().is_empty() {
+        out += &format!("  Dir:      {}\n", c.cwd());
+    }
+    if !c.branch().is_empty() {
+        out += &format!("  Branch:   {}\n", c.branch());
+    }
+    if let Some(g) = c.group() {
+        out += &format!("  Group:    {g}\n");
+    }
+    if !c.note().is_empty() {
+        out += &format!("  Note:     {}\n", c.note());
+    }
+    if report.risk != safety::RiskLevel::None {
+        out += &format!(
+            "  Risk:     {} ({})\n",
+            report.risk.as_str(),
+            report.reasons.join(", ")
+        );
+    }
+    if let Some(code) = val.get("exit_code").and_then(Value::as_i64) {
+        out += &format!("  Exit:     {code}\n");
+    }
+    if let Some(ms) = val.get("duration_ms").and_then(Value::as_u64) {
+        out += &format!("  Duration: {:.2}s\n", ms as f64 / 1000.0);
+    }
+    if let Some(w) = waiters::active_waiters(&p.dir).get(&c.id()) {
+        out += &format!("  Waiting:  {} (pid {})\n", w.agent, w.pid);
+    }
+    out += &format!("\n{}\n", c.cmd());
+    if let Some(tail) = val.get("output_tail").and_then(Value::as_str) {
+        out += &format!("\n--- output tail ---\n{tail}\n");
+    }
+    emit(&out);
 }
 
 fn cmd_copy(args: &[String]) {
-    let a = parse(args, &[PROJECT], false);
+    let a = parse(args, &[PROJECT, ("", "cd", false)], false);
     a.max_pos(1);
     let p = paths();
     let _lock = lock(&p);
-    let mut s = Store::load(&p);
+    let mut s = match a.pos.first() {
+        Some(id) => Store::load_active_and_ids(&p, &[id]),
+        None => Store::load_active(&p),
+    };
     let i = match a.pos.first() {
         Some(id) => s.find(id),
-        None => visible(&s, false, a.val("project"))
-            .last()
-            .map(|&(i, _)| i)
-            .unwrap_or_else(|| die("nothing to copy")),
+        None => {
+            let blockers = GroupBlockers::new(&s);
+            visible(&s, false, a.val("project"))
+                .into_iter()
+                .rev()
+                .find(|(_, c)| blockers.is_ready(c))
+                .map(|(i, _)| i)
+                .unwrap_or_else(|| die("nothing to copy"))
+        }
     };
-    pbcopy(s.clip(i).cmd());
+    require_ready(&s, i);
+    let text = if a.flag("cd") {
+        let cur = directory_identity(&std::env::current_dir().unwrap_or_default());
+        wrap_with_cd(s.clip(i).cmd(), s.clip(i).cwd(), &cur)
+    } else {
+        s.clip(i).cmd().to_string()
+    };
+    pbcopy(&text);
     s.record_copy(i);
     s.save(&p);
     let c = s.clip(i);
-    emit(&format!("copied #{}: {}\n", c.id(), first_line(c.cmd(), 70)));
+    emit(&format!("copied {}: {}\n", c.label_with_short(), first_line(&text, 70)));
 }
 
 /// Print a clip (default: newest uncopied for the cwd's project) and record it as used.
 fn cmd_pull(args: &[String]) {
-    let a = parse(args, &[PROJECT], false);
+    cmd_pull_mode(args, false);
+}
+
+fn cmd_pull_mode(args: &[String], next: bool) {
+    let a = parse(
+        args,
+        &[
+            PROJECT,
+            ("", "cwd", true),
+            ("", "group", true),
+            ("", "cd", false),
+            ("", "json", false),
+            ("", "with-id", false),
+            ("", "with-token", false),
+        ],
+        false,
+    );
     a.max_pos(1);
+    if next && a.val("group").is_none() {
+        usage_error("next requires --group NAME");
+    }
+    if next && !a.pos.is_empty() {
+        usage_error("next selects a group step; omit the clip ID");
+    }
+    if a.val("group").is_some_and(|g| g.trim().is_empty()) {
+        usage_error("--group must not be empty");
+    }
+    if ["json", "with-id", "with-token"]
+        .iter()
+        .filter(|flag| a.flag(flag))
+        .count()
+        > 1
+    {
+        usage_error("choose --json, --with-id, or --with-token");
+    }
     let p = paths();
     let _lock = lock(&p);
-    let mut s = Store::load(&p);
+    let mut s = match a.pos.first() {
+        Some(id) => Store::load_active_and_ids(&p, &[id]),
+        None => Store::load_active(&p),
+    };
+    let caller_cwd = directory_identity(
+        &a.val("cwd")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default()),
+    );
     let i = match a.pos.first() {
         Some(id) => s.find(id),
         None => {
-            let project = a.val("project").map_or_else(
-                || detect_project(&std::env::current_dir().unwrap_or_default()),
-                String::from,
-            );
-            let shown = visible(&s, false, Some(&project));
-            let pick = shown
+            let project = a
+                .val("project")
+                .map_or_else(|| detect_project(Path::new(&caller_cwd)), String::from);
+            let local = a.val("cwd").is_some() || a.val("project").is_none();
+            let blockers = GroupBlockers::new(&s);
+            let all_project = visible(&s, false, Some(&project));
+            let shown: Vec<_> = all_project
                 .iter()
-                .rev()
-                .find(|(_, c)| c.copies() == 0)
-                .or(shown.last())
-                .map(|&(i, _)| i);
-            pick.unwrap_or_else(|| die(&format!("nothing queued for {project}")))
+                .copied()
+                .filter(|(_, c)| {
+                    (!local || c.cwd().is_empty() || same_directory(c.cwd(), &caller_cwd))
+                        && a.val("group").is_none_or(|group| c.group() == Some(group))
+                        && blockers.is_ready(c)
+                })
+                .collect();
+            let pick = if next || a.val("group").is_some() {
+                shown
+                    .iter()
+                    .filter(|(_, c)| c.state() != "succeeded")
+                    .min_by_key(|(_, c)| c.id())
+            } else {
+                shown.iter().rev().find(|(_, c)| c.pending()).or_else(|| {
+                    shown
+                        .iter()
+                        .rev()
+                        .find(|(_, c)| matches!(c.state(), "copied" | "inserted"))
+                })
+            }
+            .map(|&(i, _)| i);
+            pick.unwrap_or_else(|| {
+                if local {
+                    let elsewhere: Vec<_> = all_project
+                        .iter()
+                        .rev()
+                        .filter(|(_, c)| {
+                            c.pending()
+                                && blockers.is_ready(c)
+                                && a.val("group").is_none_or(|g| c.group() == Some(g))
+                                && !c.cwd().is_empty()
+                                && !same_directory(c.cwd(), &caller_cwd)
+                        })
+                        .collect();
+                    if !elsewhere.is_empty() {
+                        let cur_period = current_period();
+                        let summary: Vec<String> = elsewhere
+                            .iter()
+                            .take(3)
+                            .map(|(_, c)| format!("{} ({})", c.label(&cur_period), c.cwd()))
+                            .collect();
+                        let first_ref = elsewhere[0].1.cli_ref(&cur_period);
+                        die(&format!(
+                            "nothing queued in {caller_cwd} ({} queued elsewhere in {project}: {} — run 'ac {first_ref}' or 'ac -p {project}')",
+                            elsewhere.len(),
+                            summary.join(", ")
+                        ));
+                    }
+                }
+                die(&format!("nothing queued for {project}"))
+            })
         }
     };
-    s.record_copy(i);
+    require_ready(&s, i);
+    let c = s.clip(i);
+    let delivered_cmd = if a.flag("cd") {
+        wrap_with_cd(c.cmd(), c.cwd(), &caller_cwd)
+    } else {
+        c.cmd().to_string()
+    };
+    let out = if a.flag("json") {
+        serde_json::to_string(&json!({
+            "id": c.id(),
+            "display_id": c.display_id(),
+            "period": c.period(),
+            "short_id": c.short_id(),
+            "revision": c.revision(),
+            "cmd": delivered_cmd,
+            "cwd": c.cwd(),
+            "project": c.project(),
+            "group": c.group()
+        }))
+        .unwrap()
+            + "\n"
+    } else if a.flag("with-token") {
+        format!("{}:{}\n{}\n", c.id(), c.revision(), delivered_cmd)
+    } else if a.flag("with-id") {
+        format!("{}\n{}\n", c.id(), delivered_cmd)
+    } else {
+        format!("{}\n", delivered_cmd)
+    };
+    io::stdout()
+        .lock()
+        .write_all(out.as_bytes())
+        .unwrap_or_else(|e| die(&format!("cannot deliver command: {e}")));
+    s.record_delivery(i, "inserted");
     s.save(&p);
-    emit(&format!("{}\n", s.clip(i).cmd()));
 }
 
 fn cmd_archive(args: &[String]) {
     let a = parse(args, &[PROJECT, ("", "copied", false)], false);
     let p = paths();
     let _lock = lock(&p);
-    let mut s = Store::load(&p);
+    let mut s = if a.pos.is_empty() {
+        Store::load_active(&p)
+    } else {
+        let refs: Vec<&str> = a.pos.iter().map(String::as_str).collect();
+        Store::load_for_ids(&p, &refs)
+    };
     let mut targets: Vec<usize> = if a.pos.is_empty() {
         visible(&s, false, a.val("project")).iter().map(|&(i, _)| i).collect()
     } else {
         a.pos.iter().map(|id| s.find(id)).collect()
     };
+    targets.sort_unstable();
+    targets.dedup();
     if a.flag("copied") {
-        targets.retain(|&i| s.clip(i).copies() > 0);
+        targets.retain(|&i| s.clip(i).state() != "queued");
     }
-    let mut changed = false;
-    for &i in &targets {
-        if !s.clip(i).archived() {
-            s.modify(i, |o| {
-                o.insert("archived".into(), Value::Bool(true));
-            });
-            changed = true;
+    let mut count = 0;
+    for i in targets {
+        if workflow::archive_clip(&mut s, i) {
+            count += 1;
         }
     }
-    if changed {
+    if count > 0 {
         s.save(&p);
     }
-    emit(&format!("archived {} clip(s)\n", targets.len()));
+    emit(&format!("archived {count} clip(s)\n"));
 }
 
 /// Retag every clip (archived ones too, so stats stay grouped) after a repo rename.
@@ -962,7 +2100,11 @@ fn cmd_mv_project(args: &[String]) {
 fn cmd_projects(args: &[String]) {
     let a = parse(args, &[("a", "all", false)], false);
     a.max_pos(0);
-    let s = Store::load(&paths());
+    let s = if a.flag("all") {
+        Store::load(&paths())
+    } else {
+        Store::load_active(&paths())
+    };
     let mut t = Tally::default();
     for (_, c) in s.clips().filter(|(_, c)| a.flag("all") || !c.archived()) {
         t.add(c.project().to_string(), 1);
@@ -994,6 +2136,10 @@ fn cmd_stats(args: &[String]) {
         clips.iter().map(|c| c.copies()).sum::<usize>()
     );
 
+    let succeeded = clips.iter().filter(|c| c.state() == "succeeded").count();
+    let failed = clips.iter().filter(|c| c.state() == "failed").count();
+    out += &format!("Recorded outcomes: {succeeded} succeeded, {failed} failed (copies are handoffs)\n\n");
+
     for (title, n) in [("Top programs (adds + copies):", 1), ("\nTop subcommands:", 2)] {
         out += title;
         out.push('\n');
@@ -1010,6 +2156,9 @@ fn cmd_stats(args: &[String]) {
     let mut order: Vec<String> = Vec::new();
     let mut shapes: HashMap<String, Vec<&Clip>> = HashMap::new();
     for c in &clips {
+        if c.sensitive() || c.ephemeral() || c.is_expired() || c.cmd() == "[redacted]" {
+            continue;
+        }
         let shape = normalize(c.cmd());
         shapes
             .entry(shape.clone())
@@ -1049,6 +2198,164 @@ fn cmd_stats(args: &[String]) {
     emit(&out);
 }
 
+fn cmd_doctor(args: &[String]) {
+    parse(args, &[], false).max_pos(0);
+    let p = paths();
+    let mut out = String::new();
+    let mut warnings = 0usize;
+
+    out += &format!("Store: {}\n", p.store.display());
+    if let Ok(meta) = fs::metadata(&p.store) {
+        let mode = meta.permissions().mode() & 0o777;
+        let kb = meta.len() as f64 / 1024.0;
+        let s = Store::load(&p);
+        let total = s.entries.len();
+        let active = s.clips().filter(|(_, c)| !c.archived()).count();
+        let unparseable = s.entries.iter().filter(|e| e.clip.is_none()).count();
+        let cur_period = current_period();
+        let next_display = s.max_display_id_for_period(&cur_period) + 1;
+        let next_short = format_short_id(next_display, Some(&cur_period))
+            .map(|sh| format!(" / {sh}"))
+            .unwrap_or_default();
+        out += &format!(
+            "  ok: {total} entries ({active} active, {} archived, {unparseable} unparseable), {kb:.1} KB, mode {mode:04o} (period {cur_period}, next #{next_display}{next_short})\n",
+            total.saturating_sub(active + unparseable)
+        );
+        if mode & 0o077 != 0 {
+            warnings += 1;
+            out += "  warn: store file is readable by group/others; run: chmod 600 ~/.agent-clip/clips.jsonl\n";
+        }
+    } else {
+        out += "  info: store file does not exist yet (created on first add)\n";
+    }
+
+    let home = PathBuf::from(std::env::var_os("HOME").unwrap_or_default());
+    let app = home.join("Applications/Agent Clip.app");
+    if app.exists() {
+        let sig = Command::new("/usr/bin/codesign")
+            .args(["-dvv", &app.to_string_lossy()])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stderr).into_owned())
+            .unwrap_or_default();
+        if sig.contains("Signature=adhoc") {
+            warnings += 1;
+            out += "  warn: Agent Clip.app is ad-hoc signed (rebuilding via install.sh resets macOS Automation permissions)\n";
+            out += "        tip: create a local code-signing cert named \"Agent Clip Local\" in Keychain Access or set AGENT_CLIP_SIGN_IDENTITY\n";
+        } else if let Some(auth) = sig.lines().find(|l| l.starts_with("Authority=")) {
+            out += &format!("  ok: Agent Clip.app signed ({auth})\n");
+        } else {
+            out += "  ok: Agent Clip.app installed\n";
+        }
+    } else {
+        warnings += 1;
+        out += "  warn: ~/Applications/Agent Clip.app not found (run ./install.sh)\n";
+    }
+
+    let uid = unsafe { libc::getuid() };
+    let target = format!("gui/{uid}/com.agent-clip");
+    let launchd_ok = Command::new("/bin/launchctl")
+        .args(["print", &target])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if launchd_ok {
+        out += "  ok: LaunchAgent com.agent-clip is loaded\n";
+    } else {
+        warnings += 1;
+        out += "  warn: LaunchAgent com.agent-clip is not loaded (run ./install.sh)\n";
+    }
+
+    match herdr::socket() {
+        Some(sock) => out += &format!("  ok: herdr socket detected at {}\n", sock.display()),
+        None => out += "  info: herdr socket not running (optional)\n",
+    }
+
+    let codex_cfg = home.join(".codex/config.toml");
+    if let Ok(text) = fs::read_to_string(&codex_cfg) {
+        if text.contains(".agent-clip") || text.contains(&p.dir.to_string_lossy().as_ref()) {
+            out += "  ok: ~/.codex/config.toml allows the clip store\n";
+        } else {
+            warnings += 1;
+            out += &format!(
+                "  warn: ~/.codex/config.toml does not list {} in writable_roots\n",
+                p.dir.display()
+            );
+        }
+    }
+
+    let zshrc = home.join(".zshrc");
+    if let Ok(text) = fs::read_to_string(&zshrc) {
+        if text.contains("agent-clip.zsh") {
+            out += "  ok: ~/.zshrc sources agent-clip.zsh\n";
+        } else {
+            out += "  info: ~/.zshrc does not source shell/agent-clip.zsh (optional `ac` command)\n";
+        }
+    }
+
+    out += &format!("\nSummary: {warnings} warning(s)\n");
+    emit(&out);
+}
+
+fn cmd_completions(args: &[String]) {
+    let a = parse(args, &[], false);
+    a.max_pos(1);
+    let Some(shell) = a.pos.first().map(String::as_str) else {
+        usage_error("specify shell: zsh, bash, or fish")
+    };
+    let script = match shell {
+        "zsh" => r#"#compdef agent-clip
+_agent_clip() {
+  local -a cmds
+  cmds=(
+    'add:Queue a command'
+    'ls:List clips'
+    'show:Print a clip command'
+    'copy:Copy clip to clipboard'
+    'pull:Print clip and mark inserted'
+    'next:Hand off earliest unfinished group step'
+    'run:Interactively review and run in a PTY'
+    'edit:Edit a clip in $EDITOR'
+    'pick:Open terminal picker'
+    'status:Inspect clip state'
+    'wait:Wait for recorded outcome'
+    'done:Mark clip succeeded'
+    'failed:Mark clip failed'
+    'requeue:Retry a clip'
+    'restore:Undo archive'
+    'replace:Replace clip command from stdin'
+    'archive:Archive clips'
+    'mv-project:Retag project clips'
+    'projects:List projects'
+    'stats:Frequent command analytics'
+    'focus:Focus originating terminal'
+    'herdr-sync:Sync herdr sidebar counts'
+    'mcp:Run stdio MCP server'
+    'doctor:Check store and integrations'
+    'completions:Print shell completion script'
+  )
+  _describe 'command' cmds
+}
+compdef _agent_clip agent-clip
+"#,
+        "bash" => r#"_agent_clip_complete() {
+  local cur="${COMP_WORDS[COMP_CWORD]}"
+  local cmds="add ls show copy pull next run edit pick status wait done failed requeue restore replace archive mv-project projects stats focus herdr-sync mcp doctor completions"
+  if [[ $COMP_CWORD -eq 1 ]]; then
+    COMPREPLY=( $(compgen -W "$cmds" -- "$cur") )
+  fi
+}
+complete -F _agent_clip_complete agent-clip
+"#,
+        "fish" => r#"set -l cmds add ls show copy pull next run edit pick status wait done failed requeue restore replace archive mv-project projects stats focus herdr-sync mcp doctor completions
+complete -c agent-clip -f -n "not __fish_seen_subcommand_from $cmds" -a "$cmds"
+"#,
+        other => usage_error(&format!("unsupported shell '{other}' (expected zsh, bash, or fish)")),
+    };
+    emit(script);
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some(action) = args.first() else {
@@ -1061,6 +2368,16 @@ fn main() {
         "show" => cmd_show(rest),
         "copy" => cmd_copy(rest),
         "pull" => cmd_pull(rest),
+        "next" => cmd_pull_mode(rest, true),
+        "run" => run::cmd_run(rest),
+        "edit" => run::cmd_edit(rest),
+        "status" => workflow::cmd_status(rest),
+        "wait" => workflow::cmd_wait(rest),
+        "done" => workflow::cmd_done(rest),
+        "failed" => workflow::cmd_failed(rest),
+        "retry" | "requeue" => workflow::cmd_requeue(rest),
+        "restore" => workflow::cmd_restore(rest),
+        "replace" => workflow::cmd_replace(rest),
         "pick" => pick::cmd_pick(rest),
         "archive" => cmd_archive(rest),
         "mv-project" => cmd_mv_project(rest),
@@ -1068,11 +2385,127 @@ fn main() {
         "stats" => cmd_stats(rest),
         "herdr-sync" => herdr::cmd_sync(rest),
         "focus" => herdr::cmd_focus(rest),
+        "mcp" => mcp::cmd_mcp(rest),
+        "doctor" => cmd_doctor(rest),
+        "completions" => cmd_completions(rest),
         "-h" | "--help" => println!("{USAGE}"),
         other => usage_error(&format!("argument action: invalid choice: '{other}'")),
     }
-    // Writers refresh herdr's sidebar counts once the store lock is released.
-    if matches!(action.as_str(), "add" | "copy" | "pull" | "archive" | "mv-project") {
-        let _ = herdr::sync();
+    // Writers refresh herdr's sidebar counts asynchronously once the store lock is released.
+    if matches!(
+        action.as_str(),
+        "add"
+            | "copy"
+            | "pull"
+            | "next"
+            | "edit"
+            | "archive"
+            | "mv-project"
+            | "done"
+            | "failed"
+            | "retry"
+            | "requeue"
+            | "restore"
+            | "replace"
+    ) {
+        herdr::trigger_sync_async();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scan_top_level_handles_nested_archived_and_ids() {
+        let h = scan_top_level(r#"{"id":12,"display_id":4,"period":"2026-12","ts":1796100000.5,"archived":true}"#);
+        assert_eq!(h.id, Some(12));
+        assert_eq!(h.display_id, Some(4));
+        assert_eq!(h.period.as_deref(), Some("2026-12"));
+        assert_eq!(h.ts, Some(1796100000.5));
+        assert_eq!(h.archived, Some(true));
+
+        let h = scan_top_level(
+            r#"{"id":12,"archived":false,"history":[{"action":"restore","archived":true,"display_id":99,"period":"1999-01"}]}"#,
+        );
+        assert_eq!(h.id, Some(12));
+        assert_eq!(h.display_id, None);
+        assert_eq!(h.period, None);
+        assert_eq!(h.archived, Some(false));
+
+        let h = scan_top_level(r#"{"id":7,"history":[{"id":99,"archived":true}],"archived":false}"#);
+        assert_eq!(h.id, Some(7));
+        assert_eq!(h.archived, Some(false));
+
+        let h = scan_top_level(r#"{"id":3,"cmd":"echo \"archived\":true","archived":false}"#);
+        assert_eq!(h.id, Some(3));
+        assert_eq!(h.archived, Some(false));
+
+        assert_eq!(scan_top_level(r#"{"id":1,"archived":true"#), ScannedHeader::default());
+        assert_eq!(scan_top_level("not json"), ScannedHeader::default());
+    }
+
+    #[test]
+    fn clip_ref_parses_display_period_and_canonical_forms() {
+        assert_eq!(ClipRef::parse("12"), Some(ClipRef::DisplayOrCanonical(12)));
+        assert_eq!(ClipRef::parse("#12"), Some(ClipRef::DisplayOrCanonical(12)));
+        assert_eq!(ClipRef::parse("@2055"), Some(ClipRef::Canonical(2055)));
+        assert_eq!(
+            ClipRef::parse("2612-55"),
+            Some(ClipRef::PeriodDisplay("2026-12".into(), 55))
+        );
+        assert_eq!(
+            ClipRef::parse("2611#55"),
+            Some(ClipRef::PeriodDisplay("2026-11".into(), 55))
+        );
+        assert_eq!(
+            ClipRef::parse("2611/55"),
+            Some(ClipRef::PeriodDisplay("2026-11".into(), 55))
+        );
+        assert_eq!(
+            ClipRef::parse("2026-11-55"),
+            Some(ClipRef::PeriodDisplay("2026-11".into(), 55))
+        );
+        assert_eq!(
+            ClipRef::parse("2026-11#55"),
+            Some(ClipRef::PeriodDisplay("2026-11".into(), 55))
+        );
+        assert_eq!(
+            ClipRef::parse("2026-11/55"),
+            Some(ClipRef::PeriodDisplay("2026-11".into(), 55))
+        );
+        // Plain YYYY-MM (without a clip number) must not misparse as YYMM-N.
+        assert_eq!(ClipRef::parse("2026-11"), None);
+        assert_eq!(ClipRef::parse("nope"), None);
+        assert_eq!(format_short_id(55, Some("2026-12")).as_deref(), Some("2612-55"));
+    }
+
+    #[test]
+    fn project_name_handles_standard_bare_and_submodule_paths() {
+        assert_eq!(
+            project_name_from_common(Path::new("/tmp/dev/my-app/.git")).as_deref(),
+            Some("my-app")
+        );
+        assert_eq!(
+            project_name_from_common(Path::new("/tmp/dev/my-app.git")).as_deref(),
+            Some("my-app")
+        );
+        assert_eq!(
+            project_name_from_common(Path::new("/tmp/dev/root/.git/modules/sub-lib")).as_deref(),
+            Some("sub-lib")
+        );
+    }
+
+    #[test]
+    fn wrap_with_cd_skips_same_dir_and_formats_multiline() {
+        assert_eq!(wrap_with_cd("npm test", "/tmp", "/tmp"), "npm test");
+        assert_eq!(
+            wrap_with_cd("npm test", "/tmp/a b", "/tmp"),
+            "cd '/tmp/a b' && npm test"
+        );
+        assert_eq!(
+            wrap_with_cd("echo 1\necho 2", "/tmp/sub", "/tmp"),
+            "cd /tmp/sub\necho 1\necho 2"
+        );
     }
 }

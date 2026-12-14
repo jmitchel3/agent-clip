@@ -17,6 +17,7 @@ if [ -d "$HOME/.agent-clipboard" ] && [ ! -e "$HOME/.agent-clip" ]; then
 fi
 
 mkdir -p "$APP/Contents/MacOS" "$BIN_DIR" "$HOME/Library/LaunchAgents" "$HOME/.agent-clip"
+chmod 700 "$HOME/.agent-clip"
 
 command -v cargo >/dev/null || { echo "install.sh: Rust is required (brew install rust)" >&2; exit 1; }
 cargo build --release --quiet --manifest-path "$ROOT/cli/Cargo.toml"
@@ -40,7 +41,22 @@ cat > "$APP/Contents/Info.plist" <<EOF
 </dict>
 </plist>
 EOF
-codesign --force --sign - "$APP" >/dev/null 2>&1
+SIGN_ID="${AGENT_CLIP_SIGN_IDENTITY:-}"
+if [ -z "$SIGN_ID" ]; then
+  IDENTITIES="$(security find-identity -v -p codesigning 2>/dev/null || true)"
+  if echo "$IDENTITIES" | grep -q '"Agent Clip Local"'; then
+    SIGN_ID="Agent Clip Local"
+  else
+    SIGN_ID="$(echo "$IDENTITIES" | sed -n 's/.*"\(Apple Development: [^"]*\)".*/\1/p' | head -n 1)"
+  fi
+fi
+if [ -n "$SIGN_ID" ]; then
+  codesign --force --sign "$SIGN_ID" "$APP" >/dev/null 2>&1
+  echo "signed app with identity: $SIGN_ID"
+else
+  codesign --force --sign - "$APP" >/dev/null 2>&1
+  echo "note: ad-hoc signed (rebuilds reset macOS Automation permissions; set AGENT_CLIP_SIGN_IDENTITY or create a local 'Agent Clip Local' cert to keep them)"
+fi
 
 # Copied, not linked, so `cargo clean` or deleting the checkout doesn't break the command.
 rm -f "$BIN_DIR/agent-clip"

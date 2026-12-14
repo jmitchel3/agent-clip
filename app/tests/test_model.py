@@ -224,6 +224,33 @@ check(storeError != nil, "Read failure not surfaced")
 var isDirectory: ObjCBool = false
 check(FileManager.default.fileExists(atPath: storeURL.path, isDirectory: &isDirectory) && isDirectory.boolValue,
       "Read failure overwrote the store")
+
+// Monthly display IDs, YYMM-N short refs, and picker lookup parity with pick.rs.
+let curPeriod = currentPeriod()
+let curYYMM = periodYYMM(curPeriod)!
+let janRow = ClipRow(["id": 500, "display_id": 1, "period": "2026-01", "cmd": "echo jan", "project": "app"])
+let curRow = ClipRow(["id": 600, "display_id": 1, "period": curPeriod, "cmd": "echo cur", "project": "app"])
+let legacyRow = ClipRow(["id": 42, "cmd": "echo legacy", "project": "app"])
+check(janRow.displayID == 1 && janRow.shortID == "2601-1" && janRow.displayLabel(currentPeriod: curPeriod) == "2601-1",
+      "Previous month clip must show compact YYMM-N label")
+check(curRow.displayID == 1 && curRow.shortID == "\(curYYMM)-1" && curRow.displayLabel(currentPeriod: curPeriod) == "#1",
+      "Current month clip must show clean #display_id with YYMM-N shortID")
+check(legacyRow.displayID == 42 && legacyRow.displayLabel(currentPeriod: curPeriod) == "#42",
+      "Legacy clip without display_id must fall back to id")
+let idSearchModel = PickerModel()
+idSearchModel.load([curRow, janRow])
+idSearchModel.query = "#1"
+check(idSearchModel.items.map(\.id) == [600, 500], "Display ID search must return newest first")
+idSearchModel.query = "2601-1"
+check(idSearchModel.items.map(\.id) == [500], "Compact YYMM-N search failed")
+idSearchModel.query = "\(curYYMM)-1"
+check(idSearchModel.items.map(\.id) == [600], "Current month YYMM-N search failed")
+idSearchModel.query = "2026-01#1"
+check(idSearchModel.items.map(\.id) == [500], "Period-qualified search failed")
+idSearchModel.query = "@500"
+check(idSearchModel.items.map(\.id) == [500], "Canonical @id search failed")
+idSearchModel.query = "600"
+check(idSearchModel.items.map(\.id) == [600], "Canonical fallback search failed")
 }
 
 let checked = DispatchSemaphore(value: 0)

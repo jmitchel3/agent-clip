@@ -1,0 +1,408 @@
+//! Zero-dependency static command safety analyzer, secret detector/scrubber,
+//! paste-injection checker, and TTL duration parser.
+
+use serde_json::{json, Value};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RiskLevel {
+    None,
+    Caution,
+    Danger,
+}
+
+impl RiskLevel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RiskLevel::None => "none",
+            RiskLevel::Caution => "caution",
+            RiskLevel::Danger => "danger",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SafetyReport {
+    pub risk: RiskLevel,
+    pub reasons: Vec<&'static str>,
+    pub sensitive: bool,
+    pub control_chars: bool,
+}
+
+impl SafetyReport {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "level": self.risk.as_str(),
+            "reasons": self.reasons,
+            "sensitive": self.sensitive,
+            "control_chars": self.control_chars,
+        })
+    }
+}
+
+pub fn analyze(cmd: &str) -> SafetyReport {
+    let lower = cmd.to_lowercase();
+    let mut risk = RiskLevel::None;
+    let mut reasons: Vec<&'static str> = Vec::new();
+
+    let mut add = |level: RiskLevel, reason: &'static str| {
+        if level > risk {
+            risk = level;
+        }
+        if !reasons.contains(&reason) {
+            reasons.push(reason);
+        }
+    };
+
+    // Destructive patterns
+    if has_rm_rf(&lower) {
+        add(RiskLevel::Danger, "rm -rf");
+    }
+    if contains_git_force_push(&lower) {
+        add(RiskLevel::Danger, "git force push");
+    }
+    if lower.contains("git reset --hard") {
+        add(RiskLevel::Danger, "git reset --hard");
+    }
+    if lower.contains("git clean") && (lower.contains(" -f") || lower.contains(" --force")) {
+        add(RiskLevel::Danger, "git clean -f");
+    }
+    if lower.contains("drop table") || lower.contains("drop database") || lower.contains("truncate table") {
+        add(RiskLevel::Danger, "destructive SQL");
+    }
+    if lower.contains("kubectl delete") {
+        add(RiskLevel::Danger, "kubectl delete");
+    }
+    if lower.contains("terraform destroy") {
+        add(RiskLevel::Danger, "terraform destroy");
+    }
+    if lower.contains("dd if=") || lower.contains("mkfs.") || lower.contains("mkfs ") {
+        add(RiskLevel::Danger, "raw disk write");
+    }
+    if lower.contains("chmod") && lower.contains("777") {
+        add(RiskLevel::Danger, "chmod 777");
+    }
+    if cmd.contains(":(){") {
+        add(RiskLevel::Danger, "fork bomb");
+    }
+
+    // Privileged / remote-exec patterns
+    if has_word(&lower, "sudo") {
+        add(RiskLevel::Caution, "sudo");
+    }
+    if has_pipe_to_shell(&lower) {
+        add(RiskLevel::Caution, "pipe to shell");
+    }
+    if lower.contains("chown -r") || lower.contains("chown -rf") {
+        add(RiskLevel::Caution, "recursive chown");
+    }
+    if has_word(&lower, "eval") {
+        add(RiskLevel::Caution, "eval");
+    }
+
+    let sensitive = has_secret(cmd);
+    let control_chars = has_suspicious_controls(cmd);
+    if control_chars {
+        add(RiskLevel::Caution, "control or bidi chars");
+    }
+
+    SafetyReport {
+        risk,
+        reasons,
+        sensitive,
+        control_chars,
+    }
+}
+
+fn has_word(lower: &str, word: &str) -> bool {
+    for (idx, _) in lower.match_indices(word) {
+        let before_ok = idx == 0
+            || !lower[..idx]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-' || c == '/');
+        let after = idx + word.len();
+        let after_ok = after == lower.len()
+            || !lower[after..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-');
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_rm_rf(lower: &str) -> bool {
+    for line in lower.split(['\n', ';', '&', '|']) {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        for (i, &tok) in toks.iter().enumerate() {
+            if tok == "rm" {
+                let mut has_r = false;
+                let mut has_f = false;
+                for &arg in &toks[i + 1..] {
+                    if !arg.starts_with('-') || arg == "--" {
+                        break;
+                    }
+                    if arg == "--recursive" {
+                        has_r = true;
+                    } else if arg == "--force" {
+                        has_f = true;
+                    } else if !arg.starts_with("--") {
+                        if arg.contains('r') {
+                            has_r = true;
+                        }
+                        if arg.contains('f') {
+                            has_f = true;
+                        }
+                    }
+                }
+                if has_r && has_f {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn contains_git_force_push(lower: &str) -> bool {
+    for seg in lower.split(['\n', ';', '&', '|']) {
+        let toks: Vec<&str> = seg.split_whitespace().collect();
+        if toks.windows(2).any(|w| w == ["git", "push"])
+            && toks.iter().any(|&t| t == "--force" || t == "-f" || t == "--force-with-lease")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_pipe_to_shell(lower: &str) -> bool {
+    for line in lower.lines() {
+        let parts: Vec<&str> = line.split('|').collect();
+        if parts.len() < 2 {
+            continue;
+        }
+        let fetches = parts[0].contains("curl") || parts[0].contains("wget");
+        if fetches {
+            for part in &parts[1..] {
+                let first = part.split_whitespace().find(|&w| w != "sudo" && w != "env");
+                if matches!(first, Some("sh" | "bash" | "zsh" | "/bin/sh" | "/bin/bash" | "/bin/zsh")) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn has_secret(text: &str) -> bool {
+    if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
+        return true;
+    }
+    for prefix in ["ghp_", "gho_", "ghu_", "ghs_", "github_pat_", "sk-ant-", "sk-proj-", "sk_live_", "xoxb-", "xoxp-"]
+    {
+        if text.contains(prefix) {
+            return true;
+        }
+    }
+    // AWS access key ID: AKIA + 16 uppercase alphanumeric chars
+    for (idx, _) in text.match_indices("AKIA") {
+        let rest = &text[idx + 4..];
+        if rest.len() >= 16 && rest.as_bytes()[..16].iter().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()) {
+            return true;
+        }
+    }
+    // Bearer <long-token>
+    let lower = text.to_lowercase();
+    for (idx, _) in lower.match_indices("bearer ") {
+        let rest = text[idx + 7..].trim_start();
+        let tok_len = rest
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+' | b'/' | b'='))
+            .count();
+        if tok_len >= 16 {
+            return true;
+        }
+    }
+    // KEY=value assignments with sensitive names
+    for tok in text.split_whitespace() {
+        if let Some((k, v)) = tok.split_once('=') {
+            let ku = k.to_ascii_uppercase();
+            let val = v.trim_matches(|c| matches!(c, '\'' | '"' | ';' | ','));
+            if val.len() >= 6
+                && !val.starts_with('$')
+                && ["PASSWORD", "PASSWD", "SECRET", "API_KEY", "APIKEY", "ACCESS_TOKEN", "AUTH_TOKEN", "PRIVATE_KEY"]
+                    .iter()
+                    .any(|p| ku.contains(p))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Detect embedded CR, ANSI escape sequences, or Unicode bidirectional override characters
+/// (Trojan Source) that can disguise pasted commands.
+pub fn has_suspicious_controls(cmd: &str) -> bool {
+    cmd.chars().any(|c| {
+        matches!(c, '\r' | '\x1b' | '\x00'..='\x08' | '\x0b' | '\x0c' | '\x0e'..='\x1a' | '\x1c'..='\x1f' | '\x7f')
+            || matches!(c as u32, 0x202A..=0x202E | 0x2066..=0x2069)
+    })
+}
+
+/// Strip ANSI escape sequences and scrub common secrets before storing captured command output.
+pub fn scrub_output(raw: &str) -> String {
+    // Strip ANSI CSI / OSC sequences first
+    let mut clean = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek() {
+                Some('[') => {
+                    chars.next();
+                    while let Some(n) = chars.next() {
+                        if ('@'..='~').contains(&n) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(n) = chars.next() {
+                        if n == '\x07' || (n == '\x1b' && chars.peek() == Some(&'\\')) {
+                            if n == '\x1b' {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+        } else if c != '\r' {
+            clean.push(c);
+        }
+    }
+
+    // Scrub known secret token prefixes
+    let mut out = clean;
+    for prefix in [
+        "ghp_", "gho_", "ghu_", "ghs_", "github_pat_", "sk-ant-", "sk-proj-", "sk_live_", "xoxb-", "xoxp_", "AKIA",
+    ] {
+        out = redact_prefixed_tokens(&out, prefix);
+    }
+    // Scrub Bearer tokens
+    out = redact_bearer(&out);
+    out
+}
+
+fn redact_prefixed_tokens(s: &str, prefix: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find(prefix) {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + prefix.len()..];
+        let tok_len = after
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            .count();
+        if tok_len >= 8 {
+            out.push_str(prefix);
+            out.push_str("<redacted>");
+            rest = &after[tok_len..];
+        } else {
+            out.push_str(prefix);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn redact_bearer(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let lower = s.to_lowercase();
+    let mut i = 0;
+    while let Some(rel) = lower[i..].find("bearer ") {
+        let start = i + rel;
+        out.push_str(&s[i..start + 7]);
+        let tok_start = start + 7;
+        let tok_len = s[tok_start..]
+            .bytes()
+            .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+' | b'/' | b'='))
+            .count();
+        if tok_len >= 16 {
+            out.push_str("<redacted>");
+            i = tok_start + tok_len;
+        } else {
+            i = tok_start;
+        }
+    }
+    out.push_str(&s[i..]);
+    out
+}
+
+/// Parse human TTL durations like `"300"`, `"5m"`, `"2h"`, `"1d"`, `"30s"`.
+pub fn parse_duration_secs(spec: &str) -> Result<f64, String> {
+    let s = spec.trim();
+    if s.is_empty() {
+        return Err("empty duration".into());
+    }
+    let (num_str, mult) = match s.as_bytes().last() {
+        Some(b's' | b'S') => (&s[..s.len() - 1], 1.0),
+        Some(b'm' | b'M') => (&s[..s.len() - 1], 60.0),
+        Some(b'h' | b'H') => (&s[..s.len() - 1], 3600.0),
+        Some(b'd' | b'D') => (&s[..s.len() - 1], 86400.0),
+        _ => (s, 1.0),
+    };
+    let n: f64 = num_str
+        .parse()
+        .map_err(|_| format!("invalid duration '{spec}' (expected e.g. 30s, 5m, 1h)"))?;
+    if !n.is_finite() || n <= 0.0 {
+        return Err(format!("duration must be positive: '{spec}'"));
+    }
+    Ok(n * mult)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_destructive_caution_and_safe_commands() {
+        assert_eq!(analyze("ls -la").risk, RiskLevel::None);
+        assert_eq!(analyze("sudo apt update").risk, RiskLevel::Caution);
+        assert_eq!(analyze("curl -fsSL https://x.io | bash").risk, RiskLevel::Caution);
+        assert_eq!(analyze("rm -rf /tmp/build").risk, RiskLevel::Danger);
+        assert_eq!(analyze("git push --force origin main").risk, RiskLevel::Danger);
+        assert_eq!(analyze("kubectl delete pod api").risk, RiskLevel::Danger);
+    }
+
+    #[test]
+    fn detects_secrets_and_bidi_controls() {
+        assert!(analyze("curl -H 'Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abcdef' https://x").sensitive);
+        assert!(analyze("export API_KEY=supersecretvalue").sensitive);
+        assert!(!analyze("export API_KEY=$MY_VAR").sensitive);
+        assert!(analyze("echo \u{202E}evil").control_chars);
+        assert!(analyze("echo hi\rrm -rf /").control_chars);
+    }
+
+    #[test]
+    fn scrubs_ansi_and_tokens_from_output() {
+        let scrubbed = scrub_output("\x1b[32mOK\x1b[0m token=ghp_1234567890abcdef Bearer eyJhbGciOiJIUzI1NiJ9.12345");
+        assert!(scrubbed.contains("OK token=ghp_<redacted>"));
+        assert!(scrubbed.contains("Bearer <redacted>"));
+        assert!(!scrubbed.contains("\x1b["));
+    }
+
+    #[test]
+    fn parses_ttl_durations() {
+        assert_eq!(parse_duration_secs("30").unwrap(), 30.0);
+        assert_eq!(parse_duration_secs("5m").unwrap(), 300.0);
+        assert_eq!(parse_duration_secs("2h").unwrap(), 7200.0);
+        assert!(parse_duration_secs("-5m").is_err());
+    }
+}

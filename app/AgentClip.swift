@@ -173,6 +173,71 @@ func mutate(ids: Set<Int>, validate: (([StoreLine]) throws -> Void)? = nil,
 func clipID(_ c: Clip) -> Int { (c["id"] as? NSNumber)?.intValue ?? -1 }
 func copyCount(_ c: Clip) -> Int { (c["copies"] as? [Any])?.count ?? 0 }
 
+func localYearMonth(_ ts: Double) -> String {
+    var t = time_t(ts)
+    var tmVal = tm()
+    localtime_r(&t, &tmVal)
+    return String(format: "%04d-%02d", Int(tmVal.tm_year) + 1900, Int(tmVal.tm_mon) + 1)
+}
+
+func currentPeriod() -> String {
+    localYearMonth(Date().timeIntervalSince1970)
+}
+
+func clipDisplayID(_ c: Clip) -> Int {
+    (c["display_id"] as? NSNumber)?.intValue ?? clipID(c)
+}
+
+func clipPeriod(_ c: Clip) -> String? {
+    if let p = c["period"] as? String, !p.isEmpty { return p }
+    if let ts = (c["ts"] as? NSNumber)?.doubleValue, ts > 0 { return localYearMonth(ts) }
+    return nil
+}
+
+func periodYYMM(_ period: String) -> String? {
+    let bytes = Array(period.utf8)
+    guard bytes.count == 7, bytes[4] == 0x2D,
+          bytes[0..<4].allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+          bytes[5..<7].allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) else { return nil }
+    let start = period.index(period.startIndex, offsetBy: 2)
+    let mid = period.index(period.startIndex, offsetBy: 4)
+    let mStart = period.index(period.startIndex, offsetBy: 5)
+    return String(period[start..<mid]) + String(period[mStart...])
+}
+
+func formatShortID(displayID: Int, period: String?) -> String? {
+    guard let period, let yymm = periodYYMM(period) else { return nil }
+    return "\(yymm)-\(displayID)"
+}
+
+func parsePeriodPrefix(_ s: String) -> String? {
+    let bytes = Array(s.utf8)
+    if bytes.count == 4, bytes.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }) {
+        let yy = String(s.prefix(2))
+        let mm = String(s.suffix(2))
+        if let m = Int(mm), (1...12).contains(m) { return "20\(yy)-\(mm)" }
+        return nil
+    }
+    if bytes.count == 7, bytes[4] == 0x2D,
+       bytes[0..<4].allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+       bytes[5..<7].allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+       let m = Int(s.suffix(2)), (1...12).contains(m) {
+        return s
+    }
+    return nil
+}
+
+func formatClipLabel(displayID: Int, period: String?, currentPeriod cur: String = currentPeriod()) -> String {
+    if let p = period, !p.isEmpty, p != cur {
+        return formatShortID(displayID: displayID, period: p) ?? "#\(displayID) · \(p)"
+    }
+    return "#\(displayID)"
+}
+
+func clipDisplayLabel(_ c: Clip, currentPeriod cur: String = currentPeriod()) -> String {
+    formatClipLabel(displayID: clipDisplayID(c), period: clipPeriod(c), currentPeriod: cur)
+}
+
 func clipStatus(_ c: Clip) -> String {
     if let state = c["status"] as? String,
        ["queued", "copied", "inserted", "succeeded", "failed"].contains(state) { return state }
@@ -892,7 +957,7 @@ func jumpToOrigin(_ row: ClipRow) {
     DispatchQueue.global(qos: .userInitiated).async {
         var tty = row.tty
         var cwd: String? = row.cwd
-        if row.herdrPane != nil || row.hcTerminal != nil, let p = cliProcess(["focus", String(row.id)]) {
+        if row.herdrPane != nil || row.hcTerminal != nil, let p = cliProcess(["focus", "@\(row.id)"]) {
             let out = Pipe()
             p.standardOutput = out
             if (try? p.run()) != nil {
@@ -926,16 +991,19 @@ func preview(_ cmd: String, width: Int = 60) -> String {
 /// The pasteboard gets the command the user actually clicked. Under the lock, ensure its
 /// copy event can still be attributed to that revision and that its group is still ready.
 func validateClipCopy(id: Int, lines: [StoreLine], expected: ClipRow? = nil) throws {
+    let curPeriod = currentPeriod()
     guard let c = lines.lazy.compactMap(\.clip).first(where: { clipID($0) == id }),
           c["archived"] as? Bool != true else {
-        throw StoreError(message: "Clip #\(id) is archived or no longer available.")
+        let label = lines.lazy.compactMap(\.clip).first(where: { clipID($0) == id })
+            .map { clipDisplayLabel($0, currentPeriod: curPeriod) } ?? "#\(id)"
+        throw StoreError(message: "Clip \(label) is archived or no longer available.")
     }
     if let expected {
         guard let cmd = c["cmd"] as? String, cmd.utf8.elementsEqual(expected.cmd.utf8),
               c["cwd"] as? String == expected.cwd,
               (c["revision"] as? Int ?? 0) == expected.revision,
               !ClipRow.isExpired(c) else {
-            throw StoreError(message: "Copied the displayed command, but #\(id) changed before its copy could be recorded.")
+            throw StoreError(message: "Copied the displayed command, but \(expected.displayLabel(currentPeriod: curPeriod)) changed before its copy could be recorded.")
         }
     }
     guard let group = c["group"] as? String, !group.isEmpty else { return }
@@ -945,7 +1013,7 @@ func validateClipCopy(id: Int, lines: [StoreLine], expected: ClipRow? = nil) thr
               other["group"] as? String == group,
               (other["project"] as? String ?? "") == (c["project"] as? String ?? ""),
               clipStatus(other) != "succeeded", realPath(other["cwd"] as? String ?? "") == cwd else { continue }
-        throw StoreError(message: "Finish or archive #\(clipID(other)) before copying this group step.")
+        throw StoreError(message: "Finish or archive \(clipDisplayLabel(other, currentPeriod: curPeriod)) before copying this group step.")
     }
 }
 
@@ -971,8 +1039,8 @@ enum ClipEdit {
             c["archived"] = archive
         case .status("queued"):
             guard prior != "queued" || c["archived"] as? Bool == true else { return false }
-            let revision = max(0, c["revision"] as? Int ?? 0).addingReportingOverflow(1)
-            guard !revision.overflow else { throw StoreError(message: "Clip revision limit reached.") }
+            let revision = max(0, (c["revision"] as? NSNumber)?.intValue ?? 0).addingReportingOverflow(1)
+            guard !revision.overflow else { throw StoreError(message: "Clip \(clipDisplayLabel(c)) has reached its revision limit.") }
             action = "requeue"
             details = ["archived": c["archived"] ?? false, "exit_code": c["exit_code"] ?? NSNull(),
                        "completed_at": c["completed_at"] ?? NSNull()]
@@ -1016,6 +1084,8 @@ final class ClipRow: Identifiable {
     let expiration: Double
     let expired: Bool
     let id: Int
+    let displayID: Int
+    let period: String?
     let cmd: String
     let displayCmd: String
     let lineCount: Int
@@ -1044,11 +1114,17 @@ final class ClipRow: Identifiable {
         [cwd, branch.map { "branch \($0)" }].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
     }
     var toastNote: String { [context, note].filter { !$0.isEmpty }.joined(separator: "\n") }
+    var shortID: String? { formatShortID(displayID: displayID, period: period) }
+    func displayLabel(currentPeriod cur: String = currentPeriod()) -> String {
+        formatClipLabel(displayID: displayID, period: period, currentPeriod: cur)
+    }
 
     init(_ c: Clip, canonicalCWD: String? = nil, now: Double = Date().timeIntervalSince1970, previous: ClipRow? = nil) {
         record = c
         self.canonicalCWD = canonicalCWD ?? realPath(c["cwd"] as? String ?? "")
         id = clipID(c)
+        displayID = clipDisplayID(c)
+        period = clipPeriod(c)
         let expiresAt = (c["expires_at"] as? NSNumber)?.doubleValue
         expiration = expiresAt.flatMap { $0 > 0 ? $0 : nil } ?? .infinity
         expired = now >= expiration
@@ -1083,7 +1159,8 @@ final class ClipRow: Identifiable {
         riskReason = safety.reason
         sensitive = safety.sensitive || ((c["sensitive"] as? Bool) == true)
         controlChars = safety.controlChars
-        searchText = [cmd, note, project, cwd ?? "", branch ?? "", agent, group ?? ""]
+        let short = formatShortID(displayID: displayID, period: period)
+        searchText = [cmd, note, project, cwd ?? "", branch ?? "", agent, group ?? "", period ?? "", short ?? ""]
             .filter { !$0.isEmpty }
             .joined(separator: " ")
             .lowercased()
@@ -1494,8 +1571,11 @@ final class PickerModel: ObservableObject {
         scope = all[(i + delta + all.count) % all.count]
     }
 
+    private(set) var activePeriod: String = currentPeriod()
+
     /// Newest first, with actively waited-on clips pinned to the top.
     func load(_ newest: [ClipRow], waiters activeWaiters: [Int: WaiterInfo] = [:]) {
+        activePeriod = currentPeriod()
         let selectedID = selectedRow?.id
         let oldSelection = selection
         waiters = activeWaiters
@@ -1530,10 +1610,34 @@ final class PickerModel: ObservableObject {
     private func refilter() {
         let q = query.trimmingCharacters(in: .whitespaces)
         defer { selection = 0 }
-        // Typing 34 or #34 jumps straight to that clip, in any project.
-        if let id = Int(q.hasPrefix("#") ? String(q.dropFirst()) : q), let hit = rows.first(where: { $0.id == id }) {
-            items = [hit]
-            return
+        // Typing 34, #34, 2612-34, 2026-11#34, or @2055 jumps straight to matching clip(s), in any project.
+        if q.hasPrefix("@"), let cid = Int(q.dropFirst()) {
+            let hits = rows.filter { $0.id == cid }
+            if !hits.isEmpty { items = hits; return }
+        }
+        if let sep = q.firstIndex(where: { $0 == "#" || $0 == "/" }), sep != q.startIndex,
+           let period = parsePeriodPrefix(String(q[..<sep])),
+           let num = Int(String(q[q.index(after: sep)...])) {
+            let hits = rows.filter { $0.displayID == num && $0.period == period }
+            if !hits.isEmpty { items = hits; return }
+        }
+        if let dash = q.lastIndex(of: "-"), dash != q.startIndex,
+           let period = parsePeriodPrefix(String(q[..<dash])),
+           let num = Int(String(q[q.index(after: dash)...])), num > 0 {
+            let hits = rows.filter { $0.displayID == num && $0.period == period }
+            if !hits.isEmpty { items = hits; return }
+        }
+        if let num = Int(q.hasPrefix("#") ? String(q.dropFirst()) : q) {
+            let byDisplay = rows.filter { $0.displayID == num }
+            if !byDisplay.isEmpty {
+                items = byDisplay
+                return
+            }
+            let byCanonical = rows.filter { $0.id == num }
+            if !byCanonical.isEmpty {
+                items = byCanonical
+                return
+            }
         }
         if q.isEmpty {
             var out: [ClipRow] = []
@@ -1563,14 +1667,16 @@ struct RowView: View {
     let showProject: Bool
     let differentDir: Bool
     let waiter: WaiterInfo?
+    let activePeriod: String
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            Text("#\(row.id)")
+            Text("#\(row.displayID)")
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(.secondary)
                 .frame(minWidth: 34, alignment: .trailing)
                 .padding(.top, 2)
+                .help("\(row.shortID ?? "#\(row.displayID)") · Stored @\(row.id)")
             VStack(alignment: .leading, spacing: 3) {
                 Text(row.displayCmd)
                     .font(.system(size: 13, design: .monospaced))
@@ -1626,6 +1732,9 @@ struct RowView: View {
                 HStack(spacing: 6) {
                     if !row.archived && !row.copied { Circle().fill(Color.accentColor).frame(width: 6, height: 6) }
                     if row.archived { Text("Archived").foregroundStyle(.orange) }
+                    if let period = row.period, period != activePeriod {
+                        Text(row.shortID ?? period).font(.system(size: 10, design: .monospaced))
+                    }
                     if showProject { Text(row.project).fontWeight(.medium) }
                     if !row.note.isEmpty { Text(row.note) }
                     Text(row.age)
@@ -1658,7 +1767,7 @@ struct ClipDetailView: View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
                 Button { model.previewID = nil } label: { Label("Back", systemImage: "chevron.left") }
-                Text("#\(row.id) · \(row.project)").font(.headline)
+                Text("\(row.displayLabel(currentPeriod: model.activePeriod)) · \(row.project)").font(.headline)
                 Spacer()
                 if row.archived { Text("Archived").foregroundStyle(.orange) }
                 Text(row.status.capitalized).foregroundStyle(row.statusColor)
@@ -1666,6 +1775,11 @@ struct ClipDetailView: View {
             ScrollView([.vertical, .horizontal]) {
                 VStack(alignment: .leading, spacing: 12) {
                     VStack(alignment: .leading, spacing: 4) {
+                        if let short = row.shortID {
+                            Text("Ref: \(short) (@\(row.id))")
+                        } else {
+                            Text("Stored ID: @\(row.id)")
+                        }
                         Text("Directory: \(row.cwd ?? "Unknown")")
                         if let worktree = row.worktree { Text("Worktree: \(worktree)") }
                         if let branch = row.branch { Text("Branch: \(branch)") }
@@ -1690,7 +1804,7 @@ struct ClipDetailView: View {
                         Text("Queued in a different folder than your active terminal. Use Copy + cd (⇧↩) to switch folders.").foregroundStyle(.orange)
                     }
                     if let blocker = model.blocker(for: row) {
-                        Text("Waiting for #\(blocker.id) to succeed or be archived.").foregroundStyle(.orange)
+                        Text("Waiting for \(blocker.displayLabel(currentPeriod: model.activePeriod)) to succeed or be archived.").foregroundStyle(.orange)
                     }
                     Text(row.displayCmd).font(.system(size: 13, design: .monospaced))
                         .fixedSize(horizontal: true, vertical: true)
@@ -1713,7 +1827,7 @@ struct ClipDetailView: View {
                 }
                 Spacer()
                 if let next = model.nextStep(for: row), next.id != row.id {
-                    Button("Next step #\(next.id)") { model.previewID = next.id }
+                    Button("Next step \(next.displayLabel(currentPeriod: model.activePeriod))") { model.previewID = next.id }
                 }
             }
             .controlSize(.small)
@@ -1778,7 +1892,7 @@ struct PickerView: View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Image(systemName: "doc.on.clipboard").foregroundStyle(.secondary)
-                TextField("Search queued commands (fuzzy, or #id)", text: $model.query)
+                TextField("Search (fuzzy, #id, or \(periodYYMM(model.activePeriod) ?? "YYMM")-id)", text: $model.query)
                     .textFieldStyle(.plain)
                     .font(.system(size: 17))
                     .focused($focused)
@@ -1814,7 +1928,8 @@ struct PickerView: View {
                                         RowView(row: row, index: i, selected: i == model.selection,
                                                 showProject: model.scope == nil,
                                                 differentDir: model.isDifferentDirectory(row),
-                                                waiter: model.waiter(for: row.id))
+                                                waiter: model.waiter(for: row.id),
+                                                activePeriod: model.activePeriod)
                                     }
                                         .buttonStyle(.plain)
                                         .id(row.id)
@@ -2633,7 +2748,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self.advanceWork = nil
             self.store.perform(.status(state), ids: [id])
             if self.toastQueue.isEmpty {
-                let label = state == "succeeded" ? "Marked #\(id) done" : "Marked #\(id) failed"
+                let display = self.store.rows.first { $0.id == id }?.displayLabel() ?? "#\(id)"
+                let label = state == "succeeded" ? "Marked \(display) done" : "Marked \(display) failed"
                 self.toast.show(.info, title: label, cmd: "")
             } else {
                 self.showNextToast()
@@ -2740,7 +2856,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let footer = row.risk == .danger
             ? "Destructive command — click to review in Preview"
             : "Click to copy  ·  drag to move  ·  ⌘⇧C picker"
-        toast.show(.pending, title: "\(row.project) · #\(row.id)", cmd: row.cmd, displayCmd: row.displayCmd, note: row.toastNote,
+        toast.show(.pending, title: "\(row.project) · \(row.displayLabel())", cmd: row.cmd, displayCmd: row.displayCmd, note: row.toastNote,
                    footer: footer, clipID: row.id, activeID: row.id, waiterLabel: waiterLabel,
                    riskLevel: row.risk, riskReason: row.riskReason, sensitive: row.sensitive,
                    differentDir: differentDir, queueIndex: toastIndex, queueCount: toastQueue.count) { [weak self] in
@@ -2750,13 +2866,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func confirmCopy(_ id: Int, _ cmd: String) {
         let row = store.row(for: id)
+        let display = row?.displayLabel() ?? "#\(id)"
         let project = row.map { " · \($0.project)" } ?? ""
         toastQueue.removeAll { $0 == id }
         toastIndex = min(toastIndex, max(toastQueue.count - 1, 0))
         let waiterLabel = activeWaiters[id]?.label
         let extended = waiterLabel != nil || row?.group != nil
         let next = toastQueue.isEmpty ? "Click to copy again  ·  mark Done or Failed above" : "Click to copy again  ·  next clip in a moment"
-        toast.show(.copied, title: "Copied #\(id)\(project)", cmd: cmd, displayCmd: row.flatMap { $0.cmd.utf8.elementsEqual(cmd.utf8) ? $0.displayCmd : nil }, note: row?.toastNote ?? "",
+        toast.show(.copied, title: "Copied \(display)\(project)", cmd: cmd, displayCmd: row.flatMap { $0.cmd.utf8.elementsEqual(cmd.utf8) ? $0.displayCmd : nil }, note: row?.toastNote ?? "",
                    footer: next, activeID: id, waiterLabel: waiterLabel, extendedHold: extended) { [weak self] in
             self?.toastCopy(id)
         }
@@ -2849,12 +2966,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             empty.isEnabled = false
             menu.addItem(empty)
         }
+        let curPeriod = currentPeriod()
         let groups = store.groups
         for row in shown.suffix(menuLimit).reversed() {
             let (cmd, note) = (row.cmd, row.note)
             let waitTag = activeWaiters[row.id] != nil ? "⏳ " : ""
             let riskTag = row.risk == .danger ? "⚠ " : ""
-            let prefix = "\(waitTag)\(riskTag)#\(row.id)  " + (filter == allProjects ? "[\(row.project)]  " : "")
+            let prefix = "\(waitTag)\(riskTag)\(row.displayLabel(currentPeriod: curPeriod))  " + (filter == allProjects ? "[\(row.project)]  " : "")
             let blocker = groups.blocker(for: row)
 
             let item = NSMenuItem(title: prefix + preview(cmd), action: #selector(copyMenuClip(_:)), keyEquivalent: "")
@@ -2863,14 +2981,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             item.isEnabled = blocker == nil
             item.state = row.copied ? .on : .off
             let when = row.age == "now" ? "just now" : row.age + " ago"
-            let blockText = blocker.map { "Waiting for #\($0.id)" } ?? ""
+            let blockText = blocker.map { "Waiting for \($0.displayLabel(currentPeriod: curPeriod))" } ?? ""
             let waitSub = activeWaiters[row.id].map { $0.label } ?? ""
             if #available(macOS 14.4, *) {
                 item.subtitle = [waitSub, blockText, row.status.capitalized, when, row.context, note]
                     .filter { !$0.isEmpty }
                     .joined(separator: " · ")
             }
-            item.toolTip = (note.isEmpty ? "" : note + "\n\n") + cmd + "\n\nQueued " + when
+            let refLine = row.shortID.map { "\($0) (@\(row.id))" } ?? "#\(row.displayID) (@\(row.id))"
+            item.toolTip = refLine + "\n\n" + (note.isEmpty ? "" : note + "\n\n") + cmd + "\n\nQueued " + when
             item.view = CopyMenuRow(item: item) { [weak self] in self?.copyMenuClip($0) }
             menu.addItem(item)
 

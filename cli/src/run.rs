@@ -1,0 +1,539 @@
+//! Interactive closed-loop PTY runner (`agent-clip run`) and editor (`agent-clip edit`).
+//!
+//! `run` displays the full command, target directory, and safety badges, waits for explicit human
+//! confirmation, executes the command inside a real PTY (so `sudo`, 2FA, logins, and colors work
+//! natively), records exit status + duration + optional scrubbed output tail, and walks `--group`
+//! sequences step by step.
+
+use super::{
+    current_period, detect_project, die, directory_identity, emit, herdr, lock, parse, paths, py_strip, require_ready,
+    safety, same_directory, visible, workflow, GroupBlockers, Store, PROJECT,
+};
+use std::ffi::CString;
+use std::fs::{self, OpenOptions};
+use std::io::{self, BufRead, Read, Write};
+use std::os::unix::io::{AsRawFd, RawFd};
+use std::path::{Path, PathBuf};
+use std::process::{exit, Command};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
+
+static WINCH_FLAG: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn handle_winch(_: libc::c_int) {
+    WINCH_FLAG.store(true, Ordering::Relaxed);
+}
+
+const MAX_CAPTURE_BYTES: usize = 8192;
+
+pub fn cmd_edit(args: &[String]) {
+    let a = parse(args, &[("n", "note", true)], false);
+    a.max_pos(1);
+    let Some(id) = a.pos.first() else {
+        super::usage_error("a clip ID is required")
+    };
+    let p = paths();
+    let (canonical_id, display_label, original) = {
+        let s = Store::load_for_ids(&p, &[id]);
+        let c = s.clip(s.find(id));
+        let cur_period = current_period();
+        (c.id(), c.label(&cur_period), c.cmd().to_string())
+    };
+    let Some(updated) = open_in_editor(&original) else {
+        die("editor cancelled or failed");
+    };
+    let trimmed = updated.trim_matches('\n');
+    if py_strip(trimmed).is_empty() {
+        die("empty command; clip unchanged");
+    }
+    if trimmed == original && a.val("note").is_none() {
+        emit(&format!("clip {display_label} unchanged\n"));
+        return;
+    }
+    let _lock = lock(&p);
+    let mut s = Store::load_for_canonical_id(&p, canonical_id);
+    let i = s
+        .find_canonical(canonical_id)
+        .unwrap_or_else(|| die(&format!("no clip with id {id}")));
+    workflow::replace_clip(&mut s, i, trimmed, a.val("note"));
+    s.save(&p);
+    emit(&format!("replaced {display_label}\n"));
+}
+
+fn open_in_editor(initial: &str) -> Option<String> {
+    let editor = std::env::var("VISUAL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("EDITOR").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "vi".into());
+    let tmp = std::env::temp_dir().join(format!("agent-clip-edit-{}.sh", std::process::id()));
+    fs::write(&tmp, format!("{initial}\n")).ok()?;
+    let status = Command::new("/bin/sh")
+        .args(["-c", &format!("{editor} \"$1\""), "sh", &tmp.to_string_lossy()])
+        .status()
+        .ok()?;
+    let content = fs::read_to_string(&tmp).ok();
+    let _ = fs::remove_file(&tmp);
+    status.success().then_some(content?)
+}
+
+pub fn cmd_run(args: &[String]) {
+    let a = parse(
+        args,
+        &[
+            PROJECT,
+            ("", "cwd", true),
+            ("", "group", true),
+            ("", "capture", false),
+            ("", "no-cd", false),
+            ("n", "note", true),
+            ("y", "yes", false),
+        ],
+        false,
+    );
+    a.max_pos(1);
+    let capture = a.flag("capture");
+    let no_cd = a.flag("no-cd");
+    let group_mode = a.val("group").is_some() && a.pos.is_empty();
+    let explicit_note = a.val("note").map(String::from);
+
+    loop {
+        let p = paths();
+        let selected = {
+            let s = match a.pos.first() {
+                Some(id) => Store::load_active_and_ids(&p, &[id]),
+                None => Store::load_active(&p),
+            };
+            let idx = match a.pos.first() {
+                Some(id) => s.find(id),
+                None => {
+                    let caller_cwd = directory_identity(
+                        &a.val("cwd")
+                            .map(PathBuf::from)
+                            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default()),
+                    );
+                    let project = a
+                        .val("project")
+                        .map_or_else(|| detect_project(Path::new(&caller_cwd)), String::from);
+                    let local = a.val("cwd").is_some() || a.val("project").is_none();
+                    let blockers = GroupBlockers::new(&s);
+                    let shown: Vec<_> = visible(&s, false, Some(&project))
+                        .into_iter()
+                        .filter(|(_, c)| {
+                            (!local || c.cwd().is_empty() || same_directory(c.cwd(), &caller_cwd))
+                                && a.val("group").is_none_or(|g| c.group() == Some(g))
+                                && blockers.is_ready(c)
+                        })
+                        .collect();
+                    let pick = if let Some(_) = a.val("group") {
+                        shown
+                            .iter()
+                            .filter(|(_, c)| c.state() != "succeeded")
+                            .min_by_key(|(_, c)| c.id())
+                    } else {
+                        shown
+                            .iter()
+                            .rev()
+                            .find(|(_, c)| c.pending())
+                            .or_else(|| shown.iter().rev().find(|(_, c)| matches!(c.state(), "copied" | "inserted")))
+                    }
+                    .map(|&(i, _)| i);
+                    match pick {
+                        Some(i) => i,
+                        None if group_mode => {
+                            emit("group complete.\n");
+                            return;
+                        }
+                        None => die(&format!("nothing ready to run for {project}")),
+                    }
+                }
+            };
+            require_ready(&s, idx);
+            let c = s.clip(idx);
+            (
+                c.id(),
+                c.label_with_short(),
+                c.revision(),
+                c.project().to_string(),
+                c.cwd().to_string(),
+                c.agent().to_string(),
+                c.note().to_string(),
+                c.cmd().to_string(),
+                c.group().map(String::from),
+            )
+        };
+
+        let (id, display_label, mut revision, project, clip_cwd, agent, note, mut cmd, group) = selected;
+        let report = safety::analyze(&cmd);
+
+        let mut edited = false;
+        if !a.flag("yes") {
+            match confirm_on_tty(
+                &display_label,
+                &project,
+                &clip_cwd,
+                &agent,
+                &note,
+                &cmd,
+                group.as_deref(),
+                &report,
+            ) {
+                Confirm::Run => {}
+                Confirm::Edit => {
+                    if let Some(new_cmd) = open_in_editor(&cmd) {
+                        let trimmed = new_cmd.trim_matches('\n');
+                        if !py_strip(trimmed).is_empty() && trimmed != cmd {
+                            cmd = trimmed.to_string();
+                            edited = true;
+                            let _lock = lock(&p);
+                            let mut s = Store::load_for_canonical_id(&p, id);
+                            let i = s
+                                .find_canonical(id)
+                                .unwrap_or_else(|| die(&format!("no clip with id @{id}")));
+                            workflow::replace_clip(&mut s, i, &cmd, None);
+                            revision = s.clip(i).revision();
+                            s.save(&p);
+                        }
+                    } else {
+                        emit("cancelled.\n");
+                        return;
+                    }
+                }
+                Confirm::Skip => {
+                    let _lock = lock(&p);
+                    let mut s = Store::load_for_canonical_id(&p, id);
+                    let i = s
+                        .find_canonical(id)
+                        .unwrap_or_else(|| die(&format!("no clip with id @{id}")));
+                    if workflow::archive_clip(&mut s, i) {
+                        s.save(&p);
+                    }
+                    herdr::trigger_sync_async();
+                    emit(&format!("skipped (archived) {display_label}\n"));
+                    if group_mode {
+                        continue;
+                    }
+                    return;
+                }
+                Confirm::Quit => {
+                    emit("cancelled.\n");
+                    return;
+                }
+            }
+        }
+
+        // Record insertion right before execution.
+        {
+            let _lock = lock(&p);
+            let mut s = Store::load_for_canonical_id(&p, id);
+            let i = s
+                .find_canonical(id)
+                .unwrap_or_else(|| die(&format!("no clip with id @{id}")));
+            s.record_delivery(i, "inserted");
+            s.save(&p);
+        }
+        herdr::trigger_sync_async();
+
+        let run_dir = if !no_cd && !clip_cwd.is_empty() && Path::new(&clip_cwd).is_dir() {
+            Some(PathBuf::from(&clip_cwd))
+        } else {
+            None
+        };
+
+        let started = Instant::now();
+        let (code, captured) = run_in_pty(&cmd, run_dir.as_deref(), capture);
+        let duration_ms = started.elapsed().as_millis() as u64;
+
+        let output_tail = if capture {
+            let scrubbed = safety::scrub_output(&captured);
+            let trimmed = scrubbed.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        } else {
+            None
+        };
+
+        {
+            let _lock = lock(&p);
+            let mut s = Store::load_for_canonical_id(&p, id);
+            let i = s
+                .find_canonical(id)
+                .unwrap_or_else(|| die(&format!("no clip with id @{id}")));
+            if s.clip(i).revision() == revision {
+                let opts = workflow::OutcomeDetails {
+                    duration_ms: Some(duration_ms),
+                    output_tail,
+                    user_note: explicit_note.clone(),
+                    edited,
+                };
+                if workflow::set_outcome_with_details(&mut s, i, code as i64, opts) {
+                    s.save(&p);
+                }
+            }
+        }
+        herdr::trigger_sync_async();
+
+        let status_label = if code == 0 { "succeeded" } else { "failed" };
+        eprintln!(
+            "\nagent-clip: {display_label} {status_label} (exit {code}, {:.1}s)",
+            duration_ms as f64 / 1000.0
+        );
+
+        if code != 0 || !group_mode {
+            if code != 0 {
+                exit(code);
+            }
+            return;
+        }
+    }
+}
+
+enum Confirm {
+    Run,
+    Edit,
+    Skip,
+    Quit,
+}
+
+fn confirm_on_tty(
+    display_label: &str,
+    project: &str,
+    cwd: &str,
+    agent: &str,
+    note: &str,
+    cmd: &str,
+    group: Option<&str>,
+    report: &safety::SafetyReport,
+) -> Confirm {
+    let mut tty = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+        .unwrap_or_else(|e| die(&format!("run requires an interactive terminal: {e}")));
+
+    let _ = writeln!(tty, "\n\x1b[1magent-clip {display_label}\x1b[0m [{project}] · agent: {agent}");
+    if let Some(g) = group {
+        let _ = writeln!(tty, "  group: {g}");
+    }
+    if !cwd.is_empty() {
+        let _ = writeln!(tty, "  dir:   {cwd}");
+    }
+    if !note.is_empty() {
+        let _ = writeln!(tty, "  note:  {note}");
+    }
+    if report.risk != safety::RiskLevel::None {
+        let color = if report.risk == safety::RiskLevel::Danger {
+            "\x1b[31;1m"
+        } else {
+            "\x1b[33;1m"
+        };
+        let _ = writeln!(
+            tty,
+            "  {color}risk:  {} ({})\x1b[0m",
+            report.risk.as_str().to_uppercase(),
+            report.reasons.join(", ")
+        );
+    }
+    if report.sensitive {
+        let _ = writeln!(tty, "  \x1b[33mwarn:  command appears to contain a secret\x1b[0m");
+    }
+    let _ = writeln!(tty, "\x1b[2m────────────────────────────────────────────────\x1b[0m");
+    for line in cmd.split('\n') {
+        if report.control_chars {
+            let escaped: String = line
+                .chars()
+                .flat_map(|c| if c.is_control() { c.escape_default().collect::<Vec<_>>() } else { vec![c] })
+                .collect();
+            let _ = writeln!(tty, "  {escaped}");
+        } else {
+            let _ = writeln!(tty, "  {line}");
+        }
+    }
+    let _ = writeln!(tty, "\x1b[2m────────────────────────────────────────────────\x1b[0m");
+    let _ = write!(tty, "[Enter] run · [e] edit · [s] skip · [q] cancel: ");
+    let _ = tty.flush();
+
+    let fd = tty.as_raw_fd();
+    let mut orig: libc::termios = unsafe { std::mem::zeroed() };
+    if unsafe { libc::tcgetattr(fd, &mut orig) } == 0 {
+        let mut raw = orig;
+        unsafe {
+            libc::cfmakeraw(&mut raw);
+            libc::tcsetattr(fd, libc::TCSANOW, &raw);
+        }
+        let mut b = [0u8; 1];
+        let got = tty.read(&mut b).unwrap_or(0);
+        unsafe { libc::tcsetattr(fd, libc::TCSANOW, &orig) };
+        let _ = writeln!(tty);
+        if got == 0 {
+            return Confirm::Quit;
+        }
+        match b[0] {
+            b'\r' | b'\n' | b'y' | b'Y' => Confirm::Run,
+            b'e' | b'E' => Confirm::Edit,
+            b's' | b'S' => Confirm::Skip,
+            _ => Confirm::Quit,
+        }
+    } else {
+        let mut line = String::new();
+        let _ = io::BufReader::new(&tty).read_line(&mut line);
+        match line.trim().to_ascii_lowercase().as_str() {
+            "" | "y" | "yes" => Confirm::Run,
+            "e" | "edit" => Confirm::Edit,
+            "s" | "skip" => Confirm::Skip,
+            _ => Confirm::Quit,
+        }
+    }
+}
+
+/// Runs `cmd` inside a real PTY attached to the current controlling terminal so interactive
+/// programs (`sudo`, 2FA, logins, colors) behave identically to typing the command directly.
+fn run_in_pty(cmd: &str, cwd: Option<&Path>, capture: bool) -> (i32, String) {
+    let shell = std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/bin/sh".into());
+    let tty_fd = OpenOptions::new().read(true).write(true).open("/dev/tty").ok();
+
+    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+    let has_tty = tty_fd.as_ref().is_some_and(|f| {
+        unsafe { libc::ioctl(f.as_raw_fd(), libc::TIOCGWINSZ, &mut ws) == 0 }
+    });
+    if !has_tty {
+        // Non-TTY fallback (e.g. automated tests with --yes).
+        let mut c = Command::new(&shell);
+        c.args(["-c", cmd]);
+        if let Some(dir) = cwd {
+            c.current_dir(dir);
+        }
+        if capture {
+            let out = c.output().unwrap_or_else(|e| die(&format!("cannot run command: {e}")));
+            let _ = io::stdout().write_all(&out.stdout);
+            let _ = io::stderr().write_all(&out.stderr);
+            let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+            combined.push_str(&String::from_utf8_lossy(&out.stderr));
+            if combined.len() > MAX_CAPTURE_BYTES {
+                let cut = combined.len() - MAX_CAPTURE_BYTES;
+                combined = combined.chars().skip(cut).collect();
+            }
+            return (out.status.code().unwrap_or(1), combined);
+        }
+        let status = c.status().unwrap_or_else(|e| die(&format!("cannot run command: {e}")));
+        return (status.code().unwrap_or(1), String::new());
+    }
+
+    let tty = tty_fd.unwrap();
+    let tfd = tty.as_raw_fd();
+    let mut orig_termios: libc::termios = unsafe { std::mem::zeroed() };
+    let saved_termios = unsafe { libc::tcgetattr(tfd, &mut orig_termios) == 0 };
+
+    let mut master: RawFd = -1;
+    let pid = unsafe {
+        libc::forkpty(
+            &mut master,
+            std::ptr::null_mut(),
+            if saved_termios { &mut orig_termios } else { std::ptr::null_mut() },
+            &mut ws,
+        )
+    };
+    if pid < 0 {
+        die(&format!("forkpty failed: {}", io::Error::last_os_error()));
+    }
+    if pid == 0 {
+        if let Some(dir) = cwd {
+            let _ = std::env::set_current_dir(dir);
+        }
+        let c_shell = CString::new(shell).unwrap_or_else(|_| CString::new("/bin/sh").unwrap());
+        let c_flag = CString::new("-c").unwrap();
+        let c_cmd = CString::new(cmd).unwrap_or_else(|_| CString::new("").unwrap());
+        let argv = [c_shell.as_ptr(), c_flag.as_ptr(), c_cmd.as_ptr(), std::ptr::null()];
+        unsafe {
+            libc::execv(c_shell.as_ptr(), argv.as_ptr());
+            libc::_exit(127);
+        }
+    }
+
+    // Put host tty into raw mode while forwarding bytes to/from PTY master.
+    if saved_termios {
+        let mut raw = orig_termios;
+        unsafe {
+            libc::cfmakeraw(&mut raw);
+            libc::tcsetattr(tfd, libc::TCSANOW, &raw);
+        }
+    }
+    let prev_winch = unsafe { libc::signal(libc::SIGWINCH, handle_winch as libc::sighandler_t) };
+
+    let mut captured: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        if WINCH_FLAG.swap(false, Ordering::Relaxed) {
+            let mut nws: libc::winsize = unsafe { std::mem::zeroed() };
+            if unsafe { libc::ioctl(tfd, libc::TIOCGWINSZ, &mut nws) == 0 } {
+                unsafe { libc::ioctl(master, libc::TIOCSWINSZ, &nws) };
+            }
+        }
+        let mut pfds = [
+            libc::pollfd {
+                fd: master,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: tfd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+        let rc = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 100) };
+        if rc < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if pfds[0].revents & (libc::POLLIN | libc::POLLHUP) != 0 {
+            let n = unsafe { libc::read(master, buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                break;
+            }
+            let slice = &buf[..n as usize];
+            let _ = unsafe { libc::write(tfd, slice.as_ptr().cast(), slice.len()) };
+            if capture {
+                captured.extend_from_slice(slice);
+                if captured.len() > MAX_CAPTURE_BYTES * 2 {
+                    let drop_n = captured.len() - MAX_CAPTURE_BYTES;
+                    captured.drain(..drop_n);
+                }
+            }
+        }
+        if pfds[1].revents & libc::POLLIN != 0 {
+            let n = unsafe { libc::read(tfd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n > 0 {
+                let _ = unsafe { libc::write(master, buf.as_ptr().cast(), n as usize) };
+            }
+        }
+    }
+
+    unsafe {
+        libc::close(master);
+        libc::signal(libc::SIGWINCH, prev_winch);
+        if saved_termios {
+            libc::tcsetattr(tfd, libc::TCSANOW, &orig_termios);
+        }
+    }
+
+    let mut status: libc::c_int = 0;
+    unsafe { libc::waitpid(pid, &mut status, 0) };
+    let code = if libc::WIFEXITED(status) {
+        libc::WEXITSTATUS(status)
+    } else if libc::WIFSIGNALED(status) {
+        128 + libc::WTERMSIG(status)
+    } else {
+        1
+    };
+
+    if captured.len() > MAX_CAPTURE_BYTES {
+        let drop_n = captured.len() - MAX_CAPTURE_BYTES;
+        captured.drain(..drop_n);
+    }
+    (code, String::from_utf8_lossy(&captured).into_owned())
+}
