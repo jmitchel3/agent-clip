@@ -11,8 +11,9 @@ use super::{
 };
 use std::ffi::CString;
 use std::fs::{self, OpenOptions};
-use std::io::{self, BufRead, Read, Write};
+use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::process::{exit, Command};
@@ -29,8 +30,8 @@ const MAX_CAPTURE_BYTES: usize = 8192;
 
 // Run under the writer lock, after returning from the terminal/editor. Also compare
 // fields that older clients can change without advancing the revision.
-fn reviewed(s: &Store, expected: &Clip) -> usize {
-    let i = s.reviewed_index(expected.review_key()).unwrap_or_else(|e| die(&e));
+fn check_review(s: &Store, expected: &Clip) -> Result<usize, String> {
+    let i = s.reviewed_index(expected.review_key())?;
     let c = s.clip(i);
     if c.cmd != expected.cmd
         || c.cwd() != expected.cwd()
@@ -40,10 +41,14 @@ fn reviewed(s: &Store, expected: &Clip) -> usize {
         || c.archived() != expected.archived()
         || c.state() != expected.state()
     {
-        die("clip changed since review; review the new command first");
+        return Err("clip changed since review; review the new command first".into());
     }
-    c.available_command().unwrap_or_else(|e| die(e));
-    i
+    c.available_command()?;
+    Ok(i)
+}
+
+fn reviewed(s: &Store, expected: &Clip) -> usize {
+    check_review(s, expected).unwrap_or_else(|e| die(&e))
 }
 
 pub fn cmd_edit(args: &[String]) {
@@ -85,14 +90,23 @@ fn open_in_editor(initial: &str) -> Option<String> {
         .or_else(|| std::env::var("EDITOR").ok().filter(|s| !s.is_empty()))
         .unwrap_or_else(|| "vi".into());
     let tmp = std::env::temp_dir().join(format!("agent-clip-edit-{}.sh", std::process::id()));
-    fs::write(&tmp, format!("{initial}\n")).ok()?;
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp)
+        .ok()?;
+    if writeln!(file, "{initial}").is_err() {
+        let _ = fs::remove_file(&tmp);
+        return None;
+    }
+    drop(file);
     let status = Command::new("/bin/sh")
         .args(["-c", &format!("{editor} \"$1\""), "sh", &tmp.to_string_lossy()])
-        .status()
-        .ok()?;
+        .status();
     let content = fs::read_to_string(&tmp).ok();
     let _ = fs::remove_file(&tmp);
-    status.success().then_some(content?)
+    status.ok()?.success().then_some(content?)
 }
 
 pub fn cmd_run(args: &[String]) {
@@ -115,6 +129,9 @@ pub fn cmd_run(args: &[String]) {
     let group_mode = a.val("group").is_some() && a.pos.is_empty();
     let explicit_note = a.val("note").map(String::from);
 
+    // An unattended group run covers only the outstanding revisions present
+    // when --yes was given. Late arrivals and replacements require a new run.
+    let mut approved = None;
     let mut stepped = false;
     'steps: loop {
         let p = paths();
@@ -143,6 +160,15 @@ pub fn cmd_run(args: &[String]) {
                                 && a.val("group").is_none_or(|g| c.group() == Some(g))
                         })
                         .collect();
+                    if group_mode && a.flag("yes") {
+                        approved.get_or_insert_with(|| {
+                            matching
+                                .iter()
+                                .filter(|(_, c)| c.state() != "succeeded")
+                                .map(|(_, c)| c.review_key())
+                                .collect::<std::collections::HashSet<_>>()
+                        });
+                    }
                     let shown: Vec<_> = matching.iter().copied().filter(|(_, c)| blockers.is_ready(c)).collect();
                     let pick = if group_mode {
                         shown
@@ -174,6 +200,11 @@ pub fn cmd_run(args: &[String]) {
                     }
                 }
             };
+            if let Some(keys) = approved.as_mut() {
+                if !keys.remove(&s.clip(idx).review_key()) {
+                    die("group changed during execution; review the outstanding steps before continuing");
+                }
+            }
             require_ready(&s, idx);
             s.clip(idx).clone()
         };
@@ -268,8 +299,13 @@ pub fn cmd_run(args: &[String]) {
         {
             let _lock = lock(&p);
             let mut s = Store::load_active_and_canonical_id(&p, id);
-            let i = reviewed(&s, &expected);
-            require_ready(&s, i);
+            let i = check_review(&s, &expected)
+                .and_then(|i| super::ready_command(&s, i).map(|_| i).map_err(String::from))
+                .unwrap_or_else(|e| {
+                    die(&format!(
+                        "{display_label} exited with code {code}, result not recorded: {e}"
+                    ))
+                });
             let opts = workflow::OutcomeDetails {
                 duration_ms: Some(duration_ms),
                 output_tail,
@@ -419,9 +455,10 @@ fn run_in_pty(cmd: &str, cwd: Option<&Path>, capture: bool) -> (i32, String) {
     let tty_fd = OpenOptions::new().read(true).write(true).open("/dev/tty").ok();
 
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    let has_tty = tty_fd
-        .as_ref()
-        .is_some_and(|f| unsafe { libc::ioctl(f.as_raw_fd(), libc::TIOCGWINSZ, &mut ws) == 0 });
+    let has_tty = io::stdin().is_terminal()
+        && tty_fd
+            .as_ref()
+            .is_some_and(|f| unsafe { libc::ioctl(f.as_raw_fd(), libc::TIOCGWINSZ, &mut ws) == 0 });
     if !has_tty {
         // Non-TTY fallback (e.g. automated tests with --yes).
         let mut c = Command::new(&shell);

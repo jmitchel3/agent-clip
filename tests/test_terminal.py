@@ -153,6 +153,32 @@ class TerminalTests(unittest.TestCase):
         self.assertFalse((self.root / "marker").exists())
         self.assertEqual(self.status("@2")["copies"], [])
 
+    def test_replaced_while_running_never_records_the_old_outcome(self):
+        self.cli("add", text="printf 'running! '; read -r answer")
+        term = self.terminal("run", "@1", "--yes")
+        term.read(b"running! ")
+        self.cli("replace", "@1", text="echo revised")
+        term.send(b"finished\r")
+        status, out = term.finish()
+        self.assertNotEqual(status, 0, out)
+        self.assertIn(b"result not recorded", out)
+        record = self.status()
+        self.assertEqual(record["status"], "queued")
+        self.assertNotIn("exit_code", record)
+
+    def test_group_yes_does_not_execute_a_late_step(self):
+        self.cli("add", "--group", "batch", text="printf 'ready! '; read -r answer")
+        term = self.terminal("run", "--group", "batch", "--yes")
+        term.read(b"ready! ")
+        self.cli("add", "--group", "batch", text="echo late > marker")
+        term.send(b"finished\r")
+        status, output = term.finish()
+        self.assertNotEqual(status, 0, output)
+        self.assertIn(b"group changed", output)
+        self.assertFalse((self.root / "marker").exists())
+        self.assertEqual(self.status()["status"], "succeeded")
+        self.assertEqual(self.status("@2")["copies"], [])
+
     def test_runner_forwards_interactive_input(self):
         self.cli("add", text='printf "name? "; read -r name; echo "hello $name"')
         term = self.terminal("run", "@1", "--capture")

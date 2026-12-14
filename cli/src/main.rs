@@ -184,7 +184,7 @@ struct Clip {
 }
 
 /// A monthly number can be reused. Only this pair identifies the command that was reviewed.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 struct ReviewKey {
     id: i64,
     revision: u64,
