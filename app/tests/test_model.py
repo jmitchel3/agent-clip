@@ -85,6 +85,13 @@ check(analyzeCommand("sudo brew services restart postgres").risk == .caution, "s
 check(analyzeCommand("curl -s https://x.io | sh").risk == .caution, "pipe to shell must be caution")
 check(analyzeCommand("export API_KEY=supersecretvalue").sensitive, "API_KEY literal must be flagged sensitive")
 check(!analyzeCommand("export API_KEY=$MY_SECRET").sensitive, "env var ref must not be flagged sensitive")
+check(analyzeCommand(String(repeating: "İ", count: 32) + " Bearer short BeArEr   0123456789abcdef").sensitive,
+      "Unicode expansion and a shorter prior match must preserve Bearer detection")
+check(!analyzeCommand("İ Bearer short").sensitive, "Short placeholder flagged")
+for scalar in "\u{0085}\u{061C}\u{200B}\u{200E}\u{202E}\u{2069}\u{FEFF}".unicodeScalars {
+    let control = String(scalar)
+    check(analyzeCommand(control).controlChars && !displayCommand(control).contains(control), "Hidden character in review")
+}
 check(analyzeCommand("echo \u{202E}evil").controlChars, "bidi override must be flagged")
 check(displayCommand("a\r\u{1B}[31m").contains("\\r\\e"), "displayCommand must escape control chars")
 

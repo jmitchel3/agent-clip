@@ -93,6 +93,24 @@ class TerminalTests(unittest.TestCase):
     def status(self, ident="@1"):
         return json.loads(self.cli("status", ident, "--json"))
 
+    def test_review_renders_invisible_characters_without_changing_payload(self):
+        command = "echo café\u202eone\u200ftwo"
+        self.cli("add", "-n", "draft\u200bnote", text=command)
+        for args, marker in ((("run", "@1"), PROMPT), (("pick",), FRAME)):
+            term = self.terminal(*args)
+            display = term.read(marker)
+            self.assertIn(br"\u{202e}one\u{200f}two", display)
+            self.assertIn(br"draft\u{200b}note", display)
+            self.assertNotIn("\u202e".encode(), display)
+            if args[0] == "run":
+                term.send(b"q")
+                self.assertEqual(term.finish()[0], 0)
+            else:
+                term.send(b"\r")
+                status, output = term.finish()
+                self.assertEqual(status, 0, output)
+                self.assertTrue(output.endswith(command.encode() + b"\n"), output)
+
     def test_pick_search_backspace_enter_and_cancel(self):
         self.cli("add", text="echo selected")
         self.cli("add", text="echo other")

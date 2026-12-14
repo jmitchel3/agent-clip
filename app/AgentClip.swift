@@ -515,10 +515,17 @@ func analyzeCommand(_ cmd: String) -> SafetyReport {
     var sensitive = prefixes.contains { cmd.contains($0) }
         || (cmd.contains("-----BEGIN ") && cmd.contains("PRIVATE KEY-----"))
     if !sensitive && lower.contains("bearer ") {
-        if let range = lower.range(of: "bearer ") {
-            let rest = cmd[range.upperBound...].drop(while: { $0 == " " })
-            let tok = rest.prefix(while: { $0.isLetter || $0.isNumber || "._-+/=".contains($0) })
-            if tok.count >= 16 { sensitive = true }
+        // Never use indices from a lowercased string to slice the original.
+        var remainder = lower[...]
+        while let range = remainder.range(of: "bearer ") {
+            remainder = remainder[range.upperBound...]
+            let token = remainder.drop(while: \.isWhitespace).prefix {
+                $0.isASCII && ($0.isLetter || $0.isNumber || "._-+/=".contains($0))
+            }
+            if token.count >= 16 {
+                sensitive = true
+                break
+            }
         }
     }
     if !sensitive {
@@ -536,15 +543,20 @@ func analyzeCommand(_ cmd: String) -> SafetyReport {
     }
 
     // Control / Trojan-Source bidi chars
-    let controlChars = cmd.unicodeScalars.contains { s in
-        let v = s.value
-        return v == 0x0D || v == 0x1B || (v < 0x20 && v != 0x09 && v != 0x0A) || v == 0x7F
-            || (0x202A...0x202E).contains(v) || (0x2066...0x2069).contains(v)
-    }
+    let controlChars = cmd.unicodeScalars.contains(where: hiddenControl)
     if controlChars { flag(.caution, "control or bidi chars") }
 
     return SafetyReport(risk: risk, reason: reasons.isEmpty ? nil : reasons.joined(separator: ", "),
                         sensitive: sensitive, controlChars: controlChars)
+}
+
+private func hiddenControl(_ scalar: Unicode.Scalar) -> Bool {
+    switch scalar.value {
+    case 0x09, 0x0A: return false
+    case 0...0x1F, 0x7F...0x9F, 0x061C, 0x200B...0x200F, 0x2028...0x202E, 0x2060, 0x2066...0x2069, 0xFEFF:
+        return true
+    default: return false
+    }
 }
 
 /// Escapes invisible control and bidi characters so pasted scripts cannot disguise text in the UI.
@@ -555,8 +567,7 @@ func displayCommand(_ cmd: String) -> String {
         let v = s.value
         if v == 0x0D { out += "\\r" }
         else if v == 0x1B { out += "\\e" }
-        else if (v < 0x20 && v != 0x09 && v != 0x0A) || v == 0x7F
-            || (0x202A...0x202E).contains(v) || (0x2066...0x2069).contains(v) {
+        else if hiddenControl(s) {
             out += String(format: "\\u{%04X}", v)
         } else {
             out.unicodeScalars.append(s)
@@ -3113,10 +3124,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let curPeriod = currentPeriod()
         let groups = store.groups
         for row in shown.suffix(menuLimit).reversed() {
-            let (cmd, note) = (row.cmd, row.note)
+            let (cmd, note) = (row.displayCmd, displayCommand(row.note))
             let waitTag = activeWaiters[row.id] != nil ? "⏳ " : ""
             let riskTag = row.risk == .danger ? "⚠ " : ""
-            let prefix = "\(waitTag)\(riskTag)\(row.displayLabel(currentPeriod: curPeriod))  " + (filter == allProjects ? "[\(row.project)]  " : "")
+            let prefix = "\(waitTag)\(riskTag)\(row.displayLabel(currentPeriod: curPeriod))  " + (filter == allProjects ? "[\(displayCommand(row.project))]  " : "")
             let blocker = groups.blocker(for: row)
 
             let item = NSMenuItem(title: prefix + preview(cmd), action: #selector(copyMenuClip(_:)), keyEquivalent: "")

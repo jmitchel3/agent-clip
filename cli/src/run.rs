@@ -343,9 +343,9 @@ enum Confirm {
 
 fn confirm_on_tty(clip: &Clip, cmd: &str, no_cd: bool) -> Confirm {
     let display_label = clip.label_with_short();
-    let project = clip.project();
-    let agent = clip.agent();
-    let note = clip.note();
+    let project = safety::review_line(clip.project());
+    let agent = safety::review_line(clip.agent());
+    let note = safety::review_line(clip.note());
     let group = clip.group();
     let cwd = if no_cd {
         "(current directory, --no-cd)"
@@ -364,10 +364,10 @@ fn confirm_on_tty(clip: &Clip, cmd: &str, no_cd: bool) -> Confirm {
         "\n\x1b[1magent-clip {display_label}\x1b[0m [{project}] · agent: {agent}"
     );
     if let Some(g) = group {
-        let _ = writeln!(tty, "  group: {g}");
+        let _ = writeln!(tty, "  group: {}", safety::review_line(g));
     }
     if !cwd.is_empty() {
-        let _ = writeln!(tty, "  dir:   {cwd}");
+        let _ = writeln!(tty, "  dir:   {}", safety::review_line(cwd));
     }
     if !note.is_empty() {
         let _ = writeln!(tty, "  note:  {note}");
@@ -390,21 +390,7 @@ fn confirm_on_tty(clip: &Clip, cmd: &str, no_cd: bool) -> Confirm {
     }
     let _ = writeln!(tty, "\x1b[2m────────────────────────────────────────────────\x1b[0m");
     for line in cmd.split('\n') {
-        if report.control_chars {
-            let escaped: String = line
-                .chars()
-                .flat_map(|c| {
-                    if c.is_control() {
-                        c.escape_default().collect::<Vec<_>>()
-                    } else {
-                        vec![c]
-                    }
-                })
-                .collect();
-            let _ = writeln!(tty, "  {escaped}");
-        } else {
-            let _ = writeln!(tty, "  {line}");
-        }
+        let _ = writeln!(tty, "  {}", safety::review_line(line));
     }
     let _ = writeln!(tty, "\x1b[2m────────────────────────────────────────────────\x1b[0m");
     let _ = write!(tty, "[Enter] run · [e] edit · [s] skip · [q] cancel: ");

@@ -511,9 +511,9 @@ fn display_width(s: &str) -> usize {
     s.chars().map(char_width).sum()
 }
 
-/// One display line: control characters flattened, cut to `width` display columns.
+/// One display line: whitespace flattened, other controls escaped, cut to `width` display columns.
 fn fit(s: &str, width: usize) -> String {
-    let flat: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let flat = safety::review_line(&s.replace(['\n', '\t'], " "));
     if display_width(&flat) <= width {
         return flat;
     }
@@ -550,16 +550,7 @@ fn wrap_lines(text: &str, width: usize) -> Vec<String> {
     let width = width.max(1);
     let mut out = Vec::new();
     for line in text.split('\n') {
-        let printable: String = line
-            .chars()
-            .flat_map(|c| {
-                if c.is_control() {
-                    c.escape_default().collect::<Vec<_>>()
-                } else {
-                    vec![c]
-                }
-            })
-            .collect();
+        let printable = safety::review_line(line);
         if printable.is_empty() {
             out.push(String::new());
             continue;
@@ -697,7 +688,7 @@ fn draw(t: &mut Term, p: &mut Picker, hints: &str, status: Option<&str>) {
         .scopes
         .iter()
         .map(|s| {
-            let name = s.as_deref().unwrap_or("All");
+            let name = safety::review_line(s.as_deref().unwrap_or("All"));
             let n = p.pending(s);
             let label = if n > 0 {
                 format!(" {name} {n} ")
@@ -744,7 +735,7 @@ fn draw(t: &mut Term, p: &mut Picker, hints: &str, status: Option<&str>) {
     if p.items.is_empty() {
         let what = match &p.scope {
             _ if !p.query.trim().is_empty() => "no matches".to_string(),
-            Some(s) => format!("nothing queued for {s}"),
+            Some(s) => format!("nothing queued for {}", safety::review_line(s)),
             None => "nothing queued".to_string(),
         };
         line(&format!("  {DIM}{what}"), &mut out);
@@ -1292,6 +1283,8 @@ mod tests {
     #[test]
     fn fits() {
         assert_eq!(fit("a\tb", 10), "a b");
+        assert_eq!(fit("a\u{202E}b", 20), r"a\u{202e}b");
+        assert_eq!(wrap_lines("x\u{200F}y\nz", 20), [r"x\u{200f}y", "z"]);
         assert_eq!(fit("abcdef", 4), "abc…");
         assert_eq!(fit("📋 hello", 5), "📋 h…");
         assert!(display_width(&fit("📋📋📋", 4)) <= 4);

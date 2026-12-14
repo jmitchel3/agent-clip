@@ -234,7 +234,9 @@ pub fn has_secret(text: &str) -> bool {
         }
     }
     // Bearer <long-token>
-    let lower = text.to_lowercase();
+    // The scheme is ASCII. Full Unicode lowercasing can move byte boundaries
+    // before the match, so offsets would no longer index the original text.
+    let lower = text.to_ascii_lowercase();
     for (idx, _) in lower.match_indices("bearer ") {
         let rest = text[idx + 7..].trim_start();
         let tok_len = rest
@@ -272,13 +274,25 @@ pub fn has_secret(text: &str) -> bool {
     false
 }
 
-/// Detect embedded CR, ANSI escape sequences, or Unicode bidirectional override characters
-/// (Trojan Source) that can disguise pasted commands.
+fn hidden_control(c: char) -> bool {
+    c.is_control() || matches!(c as u32, 0x061C | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060 | 0x2066..=0x2069 | 0xFEFF)
+}
+
 pub fn has_suspicious_controls(cmd: &str) -> bool {
-    cmd.chars().any(|c| {
-        matches!(c, '\r' | '\x1b' | '\x00'..='\x08' | '\x0b' | '\x0c' | '\x0e'..='\x1a' | '\x1c'..='\x1f' | '\x7f')
-            || matches!(c as u32, 0x202A..=0x202E | 0x2066..=0x2069)
-    })
+    cmd.chars().any(|c| !matches!(c, '\t' | '\n') && hidden_control(c))
+}
+
+/// For a single display line only. The original bytes are still used for handoff.
+pub fn review_line(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if hidden_control(c) {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 /// Strip ANSI escape sequences and scrub common secrets before storing captured command output.
@@ -367,8 +381,10 @@ fn redact_bearer(s: &str) -> String {
     while let Some(rel) = lower[i..].find("bearer ") {
         let start = i + rel;
         out.push_str(&s[i..start + 7]);
-        let tok_start = start + 7;
-        let tok_len = s[tok_start..]
+        let rest = s[start + 7..].trim_start();
+        let tok_start = s.len() - rest.len();
+        out.push_str(&s[start + 7..tok_start]);
+        let tok_len = rest
             .bytes()
             .take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+' | b'/' | b'='))
             .count();
@@ -412,6 +428,22 @@ pub fn parse_duration_secs(spec: &str) -> Result<f64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn review_preserves_unicode_and_handles_case_expansion() {
+        let input = "İİİİİİİİİİİİİİİİİİİİ Bearer a, Bébé BeArEr   0123456789abcdef🧭";
+        assert!(analyze(input).sensitive);
+        assert!(scrub_output(input).ends_with("Bearer a, Bébé BeArEr   <redacted>🧭"));
+        assert!(!analyze("İ Bearer x").sensitive);
+        assert_eq!(review_line("café 📋"), "café 📋");
+        for c in [
+            '\u{061C}', '\u{0085}', '\u{200D}', '\u{200F}', '\u{202E}', '\u{2066}', '\u{FEFF}',
+        ] {
+            let command = format!("echo {c}word");
+            assert!(analyze(&command).control_chars);
+            assert_eq!(review_line(&command), format!("echo {}word", c.escape_default()));
+        }
+    }
 
     #[test]
     fn classifies_destructive_caution_and_safe_commands() {
