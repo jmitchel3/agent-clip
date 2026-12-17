@@ -98,6 +98,7 @@ class TestStoreFixtureAndStats(unittest.TestCase):
                     os.environ["HERDR_PANE_ID"] = old_pane
             self.assertEqual(env["AGENT_CLIP_DIR"], str(store_dir))
             self.assertEqual(env["XDG_CONFIG_HOME"], str(store_dir / "xdg"))
+            self.assertEqual(env["XDG_STATE_HOME"], str(store_dir / "state"))
             self.assertNotIn("HERDR_PANE_ID", env)
             self.assertNotIn("HERDR_SOCKET_PATH", env)
             self.assertNotIn("HC_TERMINAL_ID", env)

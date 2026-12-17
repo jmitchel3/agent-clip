@@ -5,6 +5,7 @@
 //! never stall on socket I/O. Without a running herdr it is a no-op.
 
 use super::{detect_project, paths, Store};
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
@@ -246,12 +247,97 @@ pub fn sync_with_store(sock: &Path, store: &Store) -> Result<(), String> {
     Ok(())
 }
 
+// When Codex runs tools in its detached app server, they inherit the thread ID
+// but neither the TUI's HC_TERMINAL_ID nor its tty. The two local indexes are
+// readable even when the tool sandbox can't connect to the Herdr socket.
+#[derive(Deserialize)]
+struct CodexThread {
+    id: String,
+    thread_name: String,
+}
+
+#[derive(Deserialize)]
+struct CoreState {
+    terminals: HashMap<String, CoreTerminal>,
+}
+
+#[derive(Deserialize)]
+struct CoreTerminal {
+    address: String,
+    state: String,
+    title: String,
+    status: Option<CoreStatus>,
+}
+
+#[derive(Deserialize)]
+struct CoreStatus {
+    app: Option<String>,
+}
+
+fn codex_title_matches(title: &str, name: &str) -> bool {
+    // Codex adds a spinner while working, or an animated "Action Required"
+    // field while waiting for input. Never match the trailing folder name.
+    let title = title
+        .strip_prefix(|c: char| ('\u{2800}'..='\u{28ff}').contains(&c))
+        .and_then(|s| s.strip_prefix(' '))
+        .unwrap_or(title);
+    let title = title
+        .strip_prefix("Action Required | ")
+        .or_else(|| {
+            let (_, rest) = title.strip_prefix('[')?.split_once(']')?;
+            rest.strip_prefix(" Action Required | ")
+        })
+        .unwrap_or(title);
+    title == name || title.rsplit_once(" | ").is_some_and(|(thread, _)| thread == name)
+}
+
+pub fn codex_terminal(session: &str) -> Option<String> {
+    let home = PathBuf::from(std::env::var_os("HOME")?);
+    let state = std::env::var_os("XDG_STATE_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".local/state"));
+    let terminals = fs::read(state.join("herdr-core/default/terminals.json")).ok()?;
+    let codex = std::env::var_os("CODEX_HOME")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".codex"));
+    let index = fs::read_to_string(codex.join("session_index.jsonl")).ok()?;
+    // Renames append a new entry for the same thread. Never guess from
+    // the working directory, a partial title, or which terminal is active.
+    let names: HashMap<_, _> = index
+        .lines()
+        .filter_map(|line| serde_json::from_str::<CodexThread>(line).ok())
+        .map(|thread| (thread.id, thread.thread_name))
+        .collect();
+    let name = names.get(session)?.trim();
+    if name.is_empty() || names.iter().any(|(id, other)| id != session && other.trim() == name) {
+        return None;
+    }
+    let core: CoreState = serde_json::from_slice(&terminals).ok()?;
+    let mut matches = core.terminals.into_values().filter(|t| {
+        t.state == "live"
+            && t.status.as_ref().and_then(|s| s.app.as_deref()) == Some("codex")
+            && codex_title_matches(&t.title, name)
+    });
+    let address = matches.next()?.address;
+    (!address.is_empty() && matches.next().is_none()).then_some(address)
+}
+
 /// Shows the session a clip was queued from in Herdr (Herdr app terminal or herdr pane).
 pub fn focus(clip: &Value) -> Result<&'static str, String> {
     if let Some(term) = clip["hc_terminal"].as_str() {
         return focus_app(term).map(|_| "herdr-app");
     }
-    let pane = clip["herdr_pane"].as_str().ok_or("clip was not queued from herdr")?;
+    let Some(pane) = clip["herdr_pane"].as_str() else {
+        // Also recover older clips, or ones queued before the title appeared.
+        if clip["agent"] == "codex" && !clip["tty"].is_string() {
+            if let Some(term) = clip["session_id"].as_str().and_then(codex_terminal) {
+                return focus_app(&term).map(|_| "herdr-app");
+            }
+        }
+        return Err("clip was not queued from herdr or its terminal could not be identified".into());
+    };
     let sock = clip["herdr_socket"]
         .as_str()
         .map(PathBuf::from)
@@ -272,7 +358,7 @@ pub fn focus(clip: &Value) -> Result<&'static str, String> {
 
 /// Focuses Herdr when available, else falls back to Terminal.app / iTerm2 via tty.
 pub fn focus_any(clip: &Value) -> Result<&'static str, String> {
-    if clip["hc_terminal"].is_string() || clip["herdr_pane"].is_string() {
+    if clip["hc_terminal"].is_string() || clip["herdr_pane"].is_string() || !clip["tty"].is_string() {
         return focus(clip);
     }
     if let Some(tty) = clip["tty"].as_str().filter(|s| s.starts_with("/dev/")) {
@@ -344,6 +430,7 @@ fn focus_app(term: &str) -> Result<(), String> {
     // The menu bar app runs this with launchd's bare PATH.
     let bin = [
         home.join(".local/bin/herdr-app"),
+        PathBuf::from("/Applications/Herdr.app/Contents/MacOS/Herdr"),
         PathBuf::from("/Applications/Herdr.app/Contents/MacOS/herdr-app"),
     ]
     .into_iter()
@@ -394,6 +481,29 @@ pub fn cmd_sync(args: &[String]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn codex_title_requires_a_complete_thread_name() {
+        for title in [
+            "Fix copy",
+            "Fix copy | project",
+            "⠙ Fix copy | project",
+            "[  .] Action Required | Fix copy | project",
+            "[ ! ] Action Required | Fix copy | project",
+            "Action Required | Fix copy | project",
+        ] {
+            assert!(codex_title_matches(title, "Fix copy"), "{title}");
+        }
+        for title in [
+            "Fix copy again | project",
+            "Other | Fix copy",
+            "Ignore Action Required | Fix copy | project",
+            "Other | Fix copy | project",
+        ] {
+            assert!(!codex_title_matches(title, "Fix copy"), "{title}");
+        }
+        assert!(codex_title_matches("⠙ Fix | copy | project", "Fix | copy"));
+    }
 
     #[test]
     fn overlapping_sidebar_requests_get_one_final_refresh() {

@@ -29,6 +29,7 @@ impl Sandbox {
             .current_dir(cwd)
             .env("AGENT_CLIP_DIR", &self.store)
             .env("XDG_CONFIG_HOME", self.root.join("no-herdr"))
+            .env("XDG_STATE_HOME", self.root.join("no-herdr"))
             .env_remove("HERDR_SOCKET_PATH")
             .env_remove("HERDR_PANE_ID")
             .env_remove("HC_TERMINAL_ID")

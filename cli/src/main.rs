@@ -1030,6 +1030,7 @@ fn detect_session_id() -> Option<String> {
     for key in [
         "CLAUDE_SESSION_ID",
         "CODEX_THREAD_ID",
+        "CODEX_SESSION_ID",
         "ANTIGRAVITY_CONVERSATION_ID",
         "GEMINI_SESSION_ID",
         "OPENCODE_SESSION_ID",
@@ -1046,7 +1047,7 @@ fn detect_session_id() -> Option<String> {
 
 /// Where the queuing agent runs, so the app can bring that terminal forward: its herdr pane or
 /// Herdr app terminal, optional agent session ID, and the tty of the nearest ancestor that has one.
-fn origin() -> Map<String, Value> {
+fn origin(agent: &str) -> Map<String, Value> {
     let mut m = Map::new();
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
     if let Some(pane) = env("HERDR_PANE_ID") {
@@ -1059,11 +1060,16 @@ fn origin() -> Map<String, Value> {
     if let Some(term) = env("HC_TERMINAL_ID") {
         m.insert("hc_terminal".into(), term.into());
     }
-    if let Some(session) = detect_session_id() {
-        m.insert("session_id".into(), session.into());
-    }
     if let Some(tty) = ancestor_tty() {
         m.insert("tty".into(), tty.into());
+    }
+    if let Some(session) = detect_session_id() {
+        if agent == "codex" && m.is_empty() {
+            if let Some(term) = herdr::codex_terminal(&session) {
+                m.insert("hc_terminal".into(), term.into());
+            }
+        }
+        m.insert("session_id".into(), session.into());
     }
     m
 }
@@ -1633,6 +1639,12 @@ pub fn add_clip_record(opts: AddOptions) -> Result<AddedClip, String> {
     let project = opts.project.unwrap_or(detected_project);
     let cwd = run_dir.to_string_lossy().into_owned();
     let report = safety::analyze(&opts.cmd);
+    let agent = opts
+        .agent
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| detect_agent().to_string());
+    // Resolve optional terminal metadata before taking the shared store lock.
+    let mut source = origin(&agent);
 
     let p = paths();
     let _lock = try_lock(&p)?;
@@ -1686,10 +1698,6 @@ pub fn add_clip_record(opts: AddOptions) -> Result<AddedClip, String> {
         .max_display_id_for_period(&period)
         .checked_add(1)
         .ok_or("monthly ID limit reached")?;
-    let agent = opts
-        .agent
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| detect_agent().to_string());
     let mut clip = json!({
         "id": id,
         "display_id": display_id,
@@ -1724,7 +1732,7 @@ pub fn add_clip_record(opts: AddOptions) -> Result<AddedClip, String> {
         clip["expires_at"] = json!(exp);
     }
     workflow::event(clip.as_object_mut().unwrap(), "queued");
-    clip.as_object_mut().unwrap().append(&mut origin());
+    clip.as_object_mut().unwrap().append(&mut source);
     store.append(&p, &serde_json::to_string(&clip).unwrap())?;
     Ok(AddedClip {
         id,

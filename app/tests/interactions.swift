@@ -10,7 +10,7 @@ for (key, selector) in [("a", "selectAll:"), ("v", "paste:"), ("c", "copy:"), ("
         && $0.keyEquivalentModifierMask == .command })
 }
 precondition(edit.item(withTitle: "Redo")!.keyEquivalentModifierMask == [.command, .shift])
-UserDefaults.standard.register(defaults: ["projectFilter": allProjects, "jumpToSession": false, "toasts": false])
+UserDefaults.standard.register(defaults: ["projectFilter": allProjects, "jumpToSession": true, "toasts": false])
 let board = NSPasteboard.withUniqueName()
 let surface = CommandLine.arguments[1]
 let sampleCount = Int(CommandLine.arguments[2])!
@@ -27,7 +27,8 @@ let store = AppStore { command, concealed in
     if ok { didWrite?(writing, written) }
     return ok
 }
-let delegate = AppDelegate(store: store)
+var jumps: [Int] = []
+let delegate = AppDelegate(store: store, jump: { jumps.append($0.id) })
 let input = DispatchQueue(label: "test.mouse", qos: .userInteractive)
 var latencies: [Double] = []
 var deliveryDelays: [Double] = []
@@ -72,7 +73,20 @@ func checkHoverThenFinish() {
 }
 
 func finish() {
+    didWrite = nil
     let picker = delegate.picker
+    precondition(jumps == Array(repeating: id, count: sampleCount), "Expected one Herdr jump per \(surface) copy")
+    delegate.copyNewest()
+    precondition(jumps.last == 1999 && jumps.count == sampleCount + 1, "Copy newest missed the Herdr app")
+    picker.copy(store.row(for: 1998)!, withCD: true)
+    precondition(jumps.last == 1998 && jumps.count == sampleCount + 2, "Copy + cd missed the Herdr pane")
+    delegate.jumpEnabled = false
+    delegate.toastCopy(store.row(for: id)!)
+    picker.copy(store.row(for: 1999)!)
+    precondition(jumps.count == sampleCount + 2, "Disabled jump setting was ignored")
+    UserDefaults.standard.removeObject(forKey: "jumpToSession")
+    store.queue.sync {}
+    print("Herdr jumps passed for \(surface), copy newest, Copy + cd and the disabled setting")
     let host = delegate.toast.panel.contentView!
     delegate.toast.hide()
     precondition(delegate.toast.panel.contentView === host)

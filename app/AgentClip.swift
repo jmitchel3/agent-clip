@@ -971,12 +971,12 @@ func activate(_ app: NSRunningApplication) {
 /// Brings forward the session that queued a clip: its Herdr app terminal or herdr pane (through
 /// `agent-clip focus`), else its terminal tab.
 func jumpToOrigin(_ row: ClipRow) {
-    guard row.herdrPane != nil || row.hcTerminal != nil || row.tty != nil else { return }
+    guard row.canJump else { return }
     let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
     DispatchQueue.global(qos: .userInitiated).async {
         var tty = row.tty
         var cwd: String? = row.cwd
-        if row.herdrPane != nil || row.hcTerminal != nil, let p = cliProcess(["focus", "@\(row.id)"]) {
+        if row.canFocusHerdr, let p = cliProcess(["focus", "@\(row.id)"]) {
             let out = Pipe()
             p.standardOutput = out
             if (try? p.run()) != nil {
@@ -1190,6 +1190,13 @@ final class ClipRow: Identifiable {
     let tty: String?
     let herdrPane: String?
     let hcTerminal: String?
+    // Detached Codex tools can leave only a thread ID. The CLI resolves
+    // these on the worker, including clips queued before origin recovery.
+    var canFocusHerdr: Bool {
+        herdrPane != nil || hcTerminal != nil ||
+            (tty == nil && agent == "codex" && (record["session_id"] as? String)?.isEmpty == false)
+    }
+    var canJump: Bool { canFocusHerdr || tty != nil }
     let risk: RiskLevel
     let riskReason: String?
     let sensitive: Bool
@@ -1979,7 +1986,7 @@ struct ClipDetailView: View {
                 Button("Failed") { onAction(row, "failed") }.disabled(!row.available || row.archived || model.blocker(for: row) != nil)
                 Button("Requeue") { onAction(row, "queued") }.disabled(!row.available)
                 Button(row.archived ? "Restore" : "Archive") { onAction(row, row.archived ? "restore" : "archive") }
-                if row.herdrPane != nil || row.hcTerminal != nil || row.tty != nil {
+                if row.canJump {
                     Button("Jump") { onJump(row) }
                 }
                 Spacer()
@@ -2095,7 +2102,7 @@ struct PickerView: View {
                                             if !row.archived {
                                                 Button("Copy with cd (⇧↩)") { onCopy(row, true) }
                                             }
-                                            if row.herdrPane != nil || row.hcTerminal != nil || row.tty != nil {
+                                            if row.canJump {
                                                 Button("Jump to terminal (⌘J)") { onJump(row) }
                                             }
                                             Divider()
@@ -2765,8 +2772,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
     let menu = NSMenu()
     let store: AppStore
-    init(store: AppStore = AppStore()) {
+    private let jump: (ClipRow) -> Void
+    init(store: AppStore = AppStore(), jump: @escaping (ClipRow) -> Void = jumpToOrigin) {
         self.store = store
+        self.jump = jump
         super.init()
         connectToastActions()
     }
@@ -2825,13 +2834,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         guard let cmd = store.copy(id, withCD: withCD, activeDir: activeDirectory, reviewed: row) else { return }
-        confirmCopy(id, cmd)
-        if jumpEnabled, let row = store.row(for: id),
-           (row.herdrPane != nil || row.hcTerminal != nil || row.tty != nil) {
-            jumpToOrigin(row)
-        } else if !pickerLoaded || !picker.isKey {
-            yieldFocusToPreviousApp()
-        }
+        confirmCopy(id, cmd, fromToast: true)
     }
 
     func openPreview(id: Int) {
@@ -3045,7 +3048,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    func confirmCopy(_ id: Int, _ cmd: String) {
+    func confirmCopy(_ id: Int, _ cmd: String, fromToast: Bool = false) {
         let row = store.row(for: id)
         let display = row?.displayLabel() ?? "#\(id)"
         let project = row.map { " · \($0.project)" } ?? ""
@@ -3057,6 +3060,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         toast.show(.copied, title: "Copied \(display)\(project)", cmd: cmd, displayCmd: row.flatMap { $0.cmd.utf8.elementsEqual(cmd.utf8) ? $0.displayCmd : nil }, note: row?.toastNote ?? "",
                    footer: next, row: row, waiterLabel: waiterLabel, extendedHold: extended) { [weak self] in
             if let row { self?.toastCopy(row) }
+        }
+        // All app copies return to Herdr. Ordinary terminal tabs keep the
+        // toast-only behavior so copying from the picker can stay in place.
+        if jumpEnabled, let row, row.canFocusHerdr || (fromToast && row.canJump) {
+            jump(row)
+        } else if fromToast && (!pickerLoaded || !picker.isKey) {
+            yieldFocusToPreviousApp()
         }
     }
 
@@ -3186,7 +3196,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         toastItem.target = self
         toastItem.state = toastsEnabled ? .on : .off
         menu.addItem(toastItem)
-        let jumpItem = NSMenuItem(title: "Toast click jumps to the agent's terminal", action: #selector(toggleJump), keyEquivalent: "")
+        let jumpItem = NSMenuItem(title: "Jump to terminal on toast clicks and Herdr copies", action: #selector(toggleJump), keyEquivalent: "")
         jumpItem.target = self
         jumpItem.state = jumpEnabled ? .on : .off
         menu.addItem(jumpItem)

@@ -169,6 +169,7 @@ def isolated_env(store_dir: Path, extra: dict[str, str] | None = None) -> dict[s
     env = dict(os.environ)
     env["AGENT_CLIP_DIR"] = str(store_dir)
     env["XDG_CONFIG_HOME"] = str(store_dir / "xdg")
+    env["XDG_STATE_HOME"] = str(store_dir / "state")
     for var in ("HERDR_SOCKET_PATH", "HERDR_PANE_ID", "HC_TERMINAL_ID"):
         env.pop(var, None)
     if extra:

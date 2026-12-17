@@ -34,6 +34,14 @@ check(model.previewRow?.id == 2, "New arrival changed preview")
 check(model.selectedRow?.cmd == "  echo \"$HOME\"\nsecond line  ", "Command whitespace changed")
 check(ClipRow(["id": 1, "copies": [123]]).status == "copied", "Legacy state lost")
 check(!ClipRow(["id": 1, "copies": [123], "status": "queued"]).copied, "Retry must be pending")
+for origin: Clip in [["hc_terminal": "t7"], ["herdr_pane": "p4"], ["agent": "codex", "session_id": "thread"]] {
+    let source = ClipRow(origin)
+    check(source.canFocusHerdr && source.canJump, "Herdr origin lost its jump action")
+}
+let plainTerminal = ClipRow(["agent": "codex", "session_id": "thread", "tty": "/dev/ttys012"])
+check(plainTerminal.canJump && !plainTerminal.canFocusHerdr, "A terminal tty must take precedence over inference")
+check(!ClipRow(["agent": "codex", "session_id": ""]).canJump, "Empty thread ID cannot identify a terminal")
+check(!ClipRow(["agent": "other", "session_id": "thread"]).canJump, "Unrelated session cannot identify Codex")
 
 let steps = [row(2, group: "setup"), row(1, group: "setup")]
 check(groupBlocker(for: steps[0], in: steps)?.id == 1, "Group order skipped earlier clip")

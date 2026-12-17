@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 
@@ -13,10 +14,14 @@ impl Store {
         Store(dir)
     }
 
-    fn run(&self, args: &[&str], stdin: &str) -> Output {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_agent-clip"))
+    fn command(&self, args: &[&str]) -> Command {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_agent-clip"));
+        command
             .args(args)
+            .env("HOME", &self.0)
             .env("AGENT_CLIP_DIR", &self.0)
+            .env("XDG_STATE_HOME", self.0.join("state"))
+            .env("CODEX_HOME", self.0.join("codex"))
             // Keep herdr-sync away from any real herdr session.
             .env("XDG_CONFIG_HOME", &self.0)
             .env_remove("HERDR_SOCKET_PATH")
@@ -25,9 +30,12 @@ impl Store {
             .env_remove("HC_TERMINAL_ID")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::piped());
+        command
+    }
+
+    fn run(&self, args: &[&str], stdin: &str) -> Output {
+        let mut child = self.command(args).spawn().unwrap();
         child.stdin.take().unwrap().write_all(stdin.as_bytes()).unwrap();
         child.wait_with_output().unwrap()
     }
@@ -166,4 +174,90 @@ fn add_records_origin_and_focus_needs_herdr() {
     let o = s.run(&["focus", "2"], "");
     assert!(!o.status.success());
     assert!(String::from_utf8_lossy(&o.stderr).contains("not queued from herdr"));
+}
+
+#[test]
+fn detached_codex_resolves_herdr_at_add_and_focus_without_guessing() {
+    use serde_json::{json, Value};
+
+    let s = Store::new("codex-herdr");
+    let core = s.0.join("state/herdr-core/default/terminals.json");
+    let index = s.0.join("codex/session_index.jsonl");
+    let app = s.0.join(".local/bin/herdr-app");
+    for path in [&core, &index, &app] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+    }
+    fs::write(&app, "#!/bin/sh\necho \"$@\" >> \"$HOME/focused\"\n").unwrap();
+    fs::set_permissions(&app, fs::Permissions::from_mode(0o700)).unwrap();
+    let names = concat!(
+        "{\"id\":\"thread\",\"thread_name\":\"Old title\"}\n",
+        "{\"id\":\"thread\",\"thread_name\":\"Fix copy\"}\n",
+        "{\"id\":\"other\",\"thread_name\":\"Fix copy again\"}\n"
+    );
+    fs::write(&index, names).unwrap();
+    let terminal = |address: &str, title: &str| json!({"address":address, "title":title, "state":"live", "cwd":"/same", "status":{"app":"codex"}});
+    let mut state = json!({"terminals":{
+        "1": terminal("t1", "Fix copy again | same"),
+        "2": terminal("t2", "⠏ Fix copy | same"),
+        "3": terminal("t3", "Fix copy | same"),
+        "4": terminal("t4", "Fix copy | same"),
+        "5": terminal("t5", "Old title | same")
+    }});
+    state["terminals"]["3"]["state"] = json!("finished");
+    state["terminals"]["4"]["status"]["app"] = json!("claude-code");
+    fs::write(&core, state.to_string()).unwrap();
+    let add = |cmd: &str| {
+        let result = s
+            .command(&["add", "--agent", "codex", "--", cmd])
+            .env_remove("CLAUDE_SESSION_ID")
+            .env("CODEX_THREAD_ID", "thread")
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        serde_json::from_str::<Value>(s.lines().last().unwrap()).unwrap()
+    };
+    let mut clip = add("one");
+    assert_eq!(clip["session_id"], "thread");
+    if clip["tty"].is_string() {
+        // A developer running cargo test in a terminal has a real tty.
+        assert!(clip.get("hc_terminal").is_none());
+    } else {
+        assert_eq!(clip["hc_terminal"], "t2");
+    }
+    assert!(!clip.to_string().contains("Fix copy"));
+
+    // Simulate a clip from before recovery was available, or before a
+    // title appeared. Use a permanent ID different from its monthly ID.
+    let record = clip.as_object_mut().unwrap();
+    record.remove("tty");
+    record.remove("hc_terminal");
+    clip["id"] = json!(42);
+    fs::write(s.0.join("clips.jsonl"), format!("{clip}\n")).unwrap();
+    state["terminals"]["2"]["title"] = json!("[ . ] Action Required | Fix copy | same");
+    fs::write(&core, state.to_string()).unwrap();
+    assert_eq!(s.out(&["focus", "@42"], ""), "herdr-app\n");
+    assert_eq!(s.out(&["focus", "--any", "@42"], ""), "herdr-app\n");
+
+    state["terminals"]["6"] = terminal("t6", "Fix copy | same");
+    fs::write(&core, state.to_string()).unwrap();
+    assert!(!s.run(&["focus", "@42"], "").status.success());
+    assert!(add("two").get("hc_terminal").is_none());
+    state["terminals"]["6"]["title"] = json!("Other | Fix copy");
+    fs::write(&core, state.to_string()).unwrap();
+    fs::write(
+        &index,
+        format!("{names}{{\"id\":\"another\",\"thread_name\":\"Fix copy\"}}\n"),
+    )
+    .unwrap();
+    assert!(!s.run(&["focus", "@42"], "").status.success());
+    fs::write(&core, "{").unwrap();
+    assert!(add("three").get("hc_terminal").is_none());
+    // Missing or unreadable indexes must not affect an explicit terminal.
+    clip["hc_terminal"] = json!("t7");
+    fs::write(s.0.join("clips.jsonl"), format!("{clip}\n")).unwrap();
+    assert_eq!(s.out(&["focus", "@42"], ""), "herdr-app\n");
+    assert_eq!(
+        fs::read_to_string(s.0.join("focused")).unwrap(),
+        "do agent.focus --terminal t2\ndo agent.focus --terminal t2\ndo agent.focus --terminal t7\n"
+    );
 }

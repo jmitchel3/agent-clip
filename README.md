@@ -70,7 +70,7 @@ The runner checks the reviewed revision, directory and group before starting and
 
 ### Jump to the agent's terminal
 
-`agent-clip add` records where the agent runs, so clicking a toast also shows that session:
+`agent-clip add` records where the agent runs. Clicking a toast brings that session forward. For Herdr clips, copying from the picker, Preview, the menu, or `⌃⌥C` also switches to the originating terminal. This includes **Copy + cd**.
 
 | Agent runs in | What the click does |
 | --- | --- |
@@ -79,7 +79,9 @@ The runner checks the reviewed revision, directory and group before starting and
 | Terminal.app, iTerm2 | Selects the tab running the agent (matched by tty) and raises its window. |
 | Ghostty | Ghostty doesn't expose ttys, so it focuses the terminal whose folder best matches the agent's. Two sessions in the same folder can pick the wrong one. |
 
-The first jump into each app asks to let Agent Clip control it. Turn it off with "Toast click jumps to the agent's terminal" in the right-click menu. `agent-clip focus ID` does the herdr part from a shell.
+When Codex runs commands through a background server, it can pass along only the thread ID. Agent Clip looks up the thread name in Codex’s local `session_index.jsonl` and matches it to one live Codex terminal in Herdr Core’s `terminals.json`. It saves the terminal ID without copying the title into the queue. Older clips with a thread ID can use the same lookup at jump time. If the name is missing or ambiguous, the copy still succeeds and the current terminal stays selected.
+
+Turn off automatic switching with **Jump to terminal on toast clicks and Herdr copies** in the right-click menu. Use `⌘J` in the picker or `agent-clip focus ID` in a shell for a manual jump. macOS may ask for permission to control a terminal app on the first jump.
 
 Right-click the menu bar icon for settings: project filter, toast on/off, bulk archive, open the log.
 

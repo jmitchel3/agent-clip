@@ -26,6 +26,12 @@ def main():
             for clip_id in range(1, 2001):
                 record = dict(id=clip_id, cmd=f"echo test-{clip_id}", cwd="/tmp",
                               project="interaction", status="queued")
+                if clip_id == 2000:
+                    record.update(agent="codex", session_id="detached-thread")
+                elif clip_id == 1999:
+                    record.update(hc_terminal="t7")
+                elif clip_id == 1998:
+                    record.update(herdr_pane="p4")
                 fixture.write(json.dumps(record) + "\n")
         harness = root / "main.swift"
         harness.write_text(source[:source.rindex("let app = NSApplication.shared")] +
