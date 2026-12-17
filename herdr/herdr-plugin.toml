@@ -1,6 +1,6 @@
 id = "agent-clip"
 name = "Agent Clip"
-version = "0.1.0"
+version = "0.3.0"
 min_herdr_version = "0.7.4"
 description = "Pick a command your agents queued and type it into the focused pane"
 platforms = ["macos"]

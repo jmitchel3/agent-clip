@@ -1,6 +1,6 @@
 [package]
 name = "agent-clip"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "Shared clipboard of shell commands that AI agents hand to the user"
 

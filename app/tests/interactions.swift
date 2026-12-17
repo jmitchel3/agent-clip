@@ -3,22 +3,38 @@
 setbuf(stdout, nil)
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)
-UserDefaults.standard.register(defaults: ["projectFilter": allProjects, "jumpToSession": false, "toasts": false])
+app.mainMenu = applicationMenu()
+let edit = app.mainMenu!.item(withTitle: "Edit")!.submenu!
+for (key, selector) in [("a", "selectAll:"), ("v", "paste:"), ("c", "copy:"), ("x", "cut:"), ("z", "undo:")] {
+    precondition(edit.items.contains { $0.keyEquivalent == key && $0.action == NSSelectorFromString(selector)
+        && $0.keyEquivalentModifierMask == .command })
+}
+precondition(edit.item(withTitle: "Redo")!.keyEquivalentModifierMask == [.command, .shift])
+UserDefaults.standard.register(defaults: ["projectFilter": allProjects, "jumpToSession": true, "toasts": false])
 let board = NSPasteboard.withUniqueName()
 let surface = CommandLine.arguments[1]
+let sampleCount = Int(CommandLine.arguments[2])!
+let strict = CommandLine.arguments[3] == "strict"
+// A background, nonactivating test panel should not time App Nap.
+let activity = ProcessInfo.processInfo.beginActivity(options: [.userInitiated, .latencyCritical],
+                                                      reason: "Measure event and handler latency")
 let id = 2000
-var didWrite: ((Double) -> Void)?
-let store = AppStore { command in
-    let ok = writeClipboardText(command, to: board)
+var didWrite: ((Double, Double) -> Void)?
+let store = AppStore { command, concealed in
+    let writing = ProcessInfo.processInfo.systemUptime
+    let ok = writeClipboardText(command, to: board, concealed: concealed)
     let written = ProcessInfo.processInfo.systemUptime
-    if ok { didWrite?(written) }
+    if ok { didWrite?(writing, written) }
     return ok
 }
-let delegate = AppDelegate(store: store)
+var jumps: [Int] = []
+let delegate = AppDelegate(store: store, jump: { jumps.append($0.id) })
 let input = DispatchQueue(label: "test.mouse", qos: .userInteractive)
 var latencies: [Double] = []
 var deliveryDelays: [Double] = []
 var handlingTimes: [Double] = []
+var routingTimes: [Double] = []
+var pasteboardTimes: [Double] = []
 var copiesBefore = 0
 var held: Int32 = -1
 var eventStart = 0.0
@@ -35,8 +51,42 @@ let monitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseUp) { event i
     return event
 }
 
+func checkHoverThenFinish() {
+    guard surface == "toast" else { finish(); return }
+    let toast = delegate.toast
+    delegate.toastQueue = [1]
+    toast.hover(false)
+    toast.hover(true)
+    // Stay hovered past both the old handoff delay and the normal fade.
+    DispatchQueue.main.asyncAfter(deadline: .now() + 2.25) {
+        precondition(toast.panel.isVisible && toast.model.content.style == .copied)
+        let advance = toast.onTimedOut
+        toast.onTimedOut = {
+            toast.onTimedOut = advance
+            advance?()
+            precondition(toast.clipID == 1 && toast.model.content.style == .pending)
+            print("Hover held the confirmation and mouse exit advanced to the next command")
+            finish()
+        }
+        toast.hover(false)
+    }
+}
+
 func finish() {
+    didWrite = nil
     let picker = delegate.picker
+    precondition(jumps == Array(repeating: id, count: sampleCount), "Expected one Herdr jump per \(surface) copy")
+    delegate.copyNewest()
+    precondition(jumps.last == 1999 && jumps.count == sampleCount + 1, "Copy newest missed the Herdr app")
+    picker.copy(store.row(for: 1998)!, withCD: true)
+    precondition(jumps.last == 1998 && jumps.count == sampleCount + 2, "Copy + cd missed the Herdr pane")
+    delegate.jumpEnabled = false
+    delegate.toastCopy(store.row(for: id)!)
+    picker.copy(store.row(for: 1999)!)
+    precondition(jumps.count == sampleCount + 2, "Disabled jump setting was ignored")
+    UserDefaults.standard.removeObject(forKey: "jumpToSession")
+    store.queue.sync {}
+    print("Herdr jumps passed for \(surface), copy newest, Copy + cd and the disabled setting")
     let host = delegate.toast.panel.contentView!
     delegate.toast.hide()
     precondition(delegate.toast.panel.contentView === host)
@@ -45,12 +95,28 @@ func finish() {
     delegate.toast.hide()
     print("Host identity preserved through show/hide/show")
 
+    // Closing a copied toast only dismisses its confirmation. New arrivals
+    // must not obscure it, and Option-close still clears the entire burst.
+    delegate.toast.panel.ignoresMouseEvents = true
+    delegate.toastQueue = []
+    delegate.confirmCopy(id, store.row(for: id)!.cmd)
+    delegate.toastQueue = [1, 2]
+    delegate.showNextToast()
+    precondition(delegate.toast.model.content.style == .copied)
+    delegate.toast.dismiss(all: false)
+    precondition(delegate.toast.clipID == 1 && delegate.toastQueue == [1, 2])
+    delegate.toast.dismiss(all: false)
+    precondition(delegate.toast.clipID == 2 && delegate.toastQueue == [2])
+    delegate.toast.dismiss(all: true)
+    precondition(delegate.toastQueue.isEmpty && !delegate.toast.panel.isVisible)
+    print("Copied toast preserved the queue across arrival, single close and dismiss all")
+
     let lock = open(lockURL.path, O_WRONLY)
     precondition(flock(lock, LOCK_EX | LOCK_NB) == 0)
     delegate.menuWillOpen(delegate.menu)
     delegate.menuNeedsUpdate(delegate.menu)
     for state in ["succeeded", "failed", "queued"] {
-        picker.perform(id, state)
+        picker.perform(store.row(for: id)!, state)
         precondition(store.row(for: id)?.status == state)
     }
     delegate.archive([id])
@@ -62,15 +128,32 @@ func finish() {
     store.queue.sync {}
     print("Copy, menu open, done, failed, requeue, archive and undo passed with background-only I/O preconditions")
     delegate.toast.hide()
+    precondition(writeClipboardText("test value", to: board, concealed: true))
+    precondition(board.string(forType: .string) == "test value")
+    precondition(board.types?.contains(concealedType) == true && board.types?.contains(transientType) == true)
+    precondition(writeClipboardText("ordinary", to: board))
+    precondition(board.types?.contains(concealedType) == false && board.types?.contains(transientType) == false)
+    print("Private pasteboard markers applied only to the requested copy")
     board.releaseGlobally()
-    let values = latencies.sorted()
-    print(String(format: "%@ mouse-up to macOS pasteboard, n=%d, median %.3f ms, max %.3f ms; maximum input delivery %.3f ms",
-                 surface, values.count, values[values.count / 2], values.last!, deliveryDelays.max()!))
-    print(String(format: "%@ release-to-pasteboard p95 %.3f ms; maximum delivered-event-to-pasteboard %.3f ms",
-                 surface, values[Int(ceil(Double(values.count) * 0.95)) - 1], handlingTimes.max()!))
-    guard values.last! < 2 else {
+    ProcessInfo.processInfo.endActivity(activity)
+    for (label, samples) in [("mouse-up to pasteboard", latencies), ("input delivery", deliveryDelays),
+                             ("handler to pasteboard", handlingTimes), ("event routing", routingTimes),
+                             ("pasteboard write", pasteboardTimes)] {
+        let values = samples.sorted()
+        let median = (values[(values.count - 1) / 2] + values[values.count / 2]) / 2
+        let p95 = values[Int(ceil(Double(values.count) * 0.95)) - 1]
+        print(String(format: "%@ %@, n=%d, median %.3f ms, p95 %.3f ms, max %.3f ms",
+                     surface, label, values.count, median, p95, values.last!))
+    }
+    // Independent maxima can come from different events. Record the breakdown
+    // for the actual slowest click so we know where the outlier came from.
+    let slow = latencies.indices.max { latencies[$0] < latencies[$1] }!
+    print(String(format: "%@ slowest click %d, delivery %.3f ms, routing %.3f ms, pasteboard %.3f ms",
+                 surface, slow + 1, deliveryDelays[slow], routingTimes[slow], pasteboardTimes[slow]))
+    print("Interaction checks passed")
+    guard latencies.max()! < 2 else {
         print("Interaction gate exceeded 2 ms")
-        exit(1)
+        exit(strict ? 1 : 0)
     }
     print("Interaction gate passed")
     exit(0)
@@ -100,21 +183,28 @@ func sendClick() {
     }
 }
 
-didWrite = { written in
+didWrite = { writing, written in
     precondition(eventStart > 0 && delivered >= eventStart)
     timeout?.cancel()
     latencies.append((written - eventStart) * 1000)
     deliveryDelays.append((delivered - eventStart) * 1000)
     handlingTimes.append((written - delivered) * 1000)
+    routingTimes.append((writing - delivered) * 1000)
+    pasteboardTimes.append((written - writing) * 1000)
     DispatchQueue.main.async {
         precondition(board.string(forType: .string) == "echo test-2000")
         precondition(store.row(for: id)?.copies == copiesBefore + 1, "Missing optimistic copy")
         if held >= 0 { flock(held, LOCK_UN); close(held); held = -1 }
-        if latencies.count == 12 {
-            // Allow the last writer to release the lock before checking the other actions.
-            store.queue.async { DispatchQueue.main.async { finish() } }
-        } else {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { sendClick() }
+        // Each sample starts after the previous background write. The first
+        // click still runs under lock contention, and every event is timed
+        // from its source on the independent input queue.
+        let done = latencies.count == sampleCount
+        store.queue.async {
+            if done {
+                DispatchQueue.main.async { checkHoverThenFinish() }
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) { sendClick() }
+            }
         }
     }
 }

@@ -1,0 +1,77 @@
+[
+  {
+    "name": "retry clears attempt details and unblocks only the first step",
+    "records": [
+      {"id": 1, "cmd": "echo first", "status": "failed", "group": "build", "copies": [10], "revision": 2, "exit_code": 7, "completed_at": 10, "duration_ms": 400, "edited": true, "output_tail": "prior output", "user_note": "diagnosis"},
+      {"id": 2, "cmd": "echo second", "group": "build"}
+    ],
+    "action": "retry", "target": 1, "status": "queued", "revision": 3, "ready": [1],
+    "absent": ["exit_code", "completed_at", "duration_ms", "output_tail", "user_note", "edited"],
+    "history": {"action": "requeue", "exit_code": 7, "completed_at": 10, "duration_ms": 400, "edited": true, "output_tail": "prior output", "user_note": "diagnosis"}
+  },
+  {
+    "name": "ephemeral completion redacts command, history and output",
+    "records": [
+      {"id": 10, "cmd": "echo private-current", "note": "private-label", "group": "build", "ephemeral": true, "status": "inserted", "history": [{"action": "replace", "cmd": "private-old", "output_tail": "private-log", "note": "private-title"}]},
+      {"id": 11, "cmd": "echo second", "group": "build"}
+    ],
+    "action": "done", "target": 10, "status": "succeeded", "revision": 0, "ready": [11],
+    "command": "[redacted]", "absent": ["output_tail", "note"], "redact": "private-"
+  },
+  {
+    "name": "expired first step pauses the group",
+    "records": [
+      {"id": 20, "cmd": "echo private-expired", "expires_at": 1, "note": "private-label", "output_tail": "private-log", "group": "plan", "history": [{"action": "replace", "cmd": "private-old", "user_note": "private-annotation"}]},
+      {"id": 21, "cmd": "echo later", "group": "plan"},
+      {"id": 22, "cmd": "echo other", "group": "plan", "cwd": "/other"}
+    ],
+    "action": "done", "denied": true, "target": 20, "status": "queued", "revision": 0, "ready": [22],
+    "command": "[redacted]", "redact": "private-"
+  },
+  {
+    "name": "archiving an expired step explicitly skips it",
+    "records": [
+      {"id": 30, "cmd": "echo expired", "expires_at": 1, "group": "plan"},
+      {"id": 31, "cmd": "echo next", "group": "plan"}
+    ],
+    "action": "archive", "target": 30, "status": "queued", "revision": 0, "ready": [31], "archived": true
+  },
+  {
+    "name": "redacted failure cannot be retried",
+    "records": [
+      {"id": 40, "status": "failed", "cmd": "[redacted]", "redacted": true, "ephemeral": true, "revision": 2}
+    ],
+    "action": "retry", "denied": true, "target": 40, "status": "failed", "revision": 2, "ready": [], "command": "[redacted]"
+  },
+  {
+    "name": "an old review cannot complete a replacement",
+    "records": [
+      {"id": 50, "cmd": "echo replacement", "revision": 4, "group": "test"},
+      {"id": 51, "cmd": "echo next", "group": "test"}
+    ],
+    "action": "done", "expected_revision": 3, "denied": true, "target": 50, "status": "queued", "revision": 4, "ready": [50]
+  },
+  {
+    "name": "a blocked step cannot be completed",
+    "records": [
+      {"id": 60, "cmd": "echo first", "group": "test", "copies": [3]},
+      {"id": 61, "cmd": "echo next", "group": "test"}
+    ],
+    "action": "done", "denied": true, "target": 61, "status": "queued", "revision": 0, "ready": []
+  },
+  {
+    "name": "a retry must not reuse the last representable revision",
+    "records": [
+      {"id": 65, "cmd": "echo prior", "status": "failed", "revision": 9223372036854775807, "exit_code": 2}
+    ],
+    "action": "retry", "denied": true, "target": 65, "status": "failed", "revision": 9223372036854775807, "ready": []
+  },
+  {
+    "name": "active monthly number wins over a newer archived match",
+    "records": [
+      {"id": 70, "cmd": "echo active", "display_id": 1, "period": "2025-10"},
+      {"id": 71, "cmd": "echo archived", "display_id": 1, "period": "2025-11", "archived": true}
+    ],
+    "action": "done", "lookup": "1", "target": 70, "status": "succeeded", "revision": 0, "ready": []
+  }
+]

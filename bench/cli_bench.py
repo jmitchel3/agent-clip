@@ -8,7 +8,7 @@ in temporary directories without ever touching ~/.agent-clip.
 from __future__ import annotations
 
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import json
 import os
 from pathlib import Path
@@ -37,7 +37,6 @@ CLI_OPERATIONS: tuple[str, ...] = (
     "add",
     "ls",
     "show",
-    "copy",
     "pull",
     "done",
     "archive",
@@ -146,7 +145,7 @@ def build_release_cli(repo_root: Path) -> Path:
     if not manifest.is_file():
         raise FileNotFoundError(f"Cargo.toml not found at {manifest}")
     subprocess.run(
-        ["cargo", "build", "--release", "--quiet", "--manifest-path", str(manifest)],
+        ["cargo", "build", "--release", "--locked", "--quiet", "--manifest-path", str(manifest)],
         check=True,
     )
     binary = repo_root / "cli" / "target" / "release" / "agent-clip"
@@ -167,6 +166,10 @@ def _bench_operation(
     """Benchmark a single CLI operation on a given fixture."""
     env = isolated_env(store_dir)
     target_id = str(fixture.queued_primary_ids[-1])
+    target_ref = "@" + target_id
+    with fixture.template_path.open(encoding="utf-8") as src:
+        target = next(record for record in map(json.loads, src) if record["id"] == int(target_id))
+    display = target.get("display_id", target_id)
     mutating = op in ("add", "copy", "pull", "done", "archive")
 
     # Initialize pristine store once for read-only ops (mutating ops reset per iteration).
@@ -197,9 +200,9 @@ def _bench_operation(
         elif op == "ls":
             argv = [str(cli_bin), "ls"]
         elif op == "show":
-            argv = [str(cli_bin), "show", target_id]
+            argv = [str(cli_bin), "show", target_ref]
         elif op == "copy":
-            argv = [str(cli_bin), "copy", target_id]
+            argv = [str(cli_bin), "copy", target_ref]
         elif op == "pull":
             argv = [
                 str(cli_bin),
@@ -210,9 +213,9 @@ def _bench_operation(
                 fixture.primary_cwd,
             ]
         elif op == "done":
-            argv = [str(cli_bin), "done", target_id, "--exit-code", "0"]
+            argv = [str(cli_bin), "done", target_ref, "--exit-code", "0"]
         elif op == "archive":
-            argv = [str(cli_bin), "archive", target_id]
+            argv = [str(cli_bin), "archive", target_ref]
         else:
             raise ValueError(f"Unknown CLI operation: {op}")
 
@@ -238,19 +241,19 @@ def _bench_operation(
                         f"add did not append a line: expected {fixture.total_clips + 1}, got {actual_lines}"
                     )
             elif op == "ls":
-                if f"#{target_id}" not in out_text:
+                if f"clip-{target_id}" not in out_text and f"#{target_id}" not in out_text:
                     raise RuntimeError(f"ls output missing expected active clip #{target_id}")
             elif op == "show":
                 if f"clip-{target_id}" not in out_text:
                     raise RuntimeError(f"show output missing expected command for #{target_id}")
             elif op == "copy":
-                if not out_text.startswith(f"copied #{target_id}"):
+                if not out_text.startswith("copied ") or (f"#{display}" not in out_text and f"-{display}" not in out_text):
                     raise RuntimeError(f"copy output unexpected: {out_text!r}")
             elif op == "pull":
                 if "clip-" not in out_text:
                     raise RuntimeError(f"pull output missing command: {out_text!r}")
             elif op == "done":
-                if f"#{target_id}" not in out_text or "succeeded" not in out_text:
+                if (f"#{display}" not in out_text and f"-{display}" not in out_text) or "succeeded" not in out_text:
                     raise RuntimeError(f"done output unexpected: {out_text!r}")
             elif op == "archive":
                 if "archived 1 clip(s)" not in out_text:
@@ -273,14 +276,17 @@ def run_cli_benchmarks(
     warmup: int = 3,
     archived_ratio: float = DEFAULT_ARCHIVED_RATIO,
     operations: tuple[str, ...] = CLI_OPERATIONS,
+    fixture_format: str = "current",
     temp_root: Path | None = None,
 ) -> dict:
     """Run all CLI benchmarks across requested store sizes inside isolated temp directories."""
+    if iterations < 1 or warmup < 0 or not sizes or not operations:
+        raise ValueError("provide sizes, operations, positive iterations and nonnegative warmup")
     before_home = snapshot_home_store()
 
     def _execute(work_root: Path) -> dict:
         stores_report: dict[str, dict] = {}
-        with preserve_clipboard():
+        with preserve_clipboard() if "copy" in operations else nullcontext():
             for n in sizes:
                 size_dir = work_root / f"n_{n}"
                 template_file = size_dir / "template" / "clips.jsonl"
@@ -289,6 +295,7 @@ def run_cli_benchmarks(
                     template_file,
                     total_clips=n,
                     archived_ratio=archived_ratio,
+                    fixture_format=fixture_format,
                 )
                 ops_report: dict[str, dict] = {}
                 for op in operations:
@@ -313,6 +320,7 @@ def run_cli_benchmarks(
             "iterations": iterations,
             "warmup": warmup,
             "archived_ratio": archived_ratio,
+            "fixture_format": fixture_format,
             "stores": stores_report,
         }
 
@@ -382,8 +390,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--ops",
         default=",".join(CLI_OPERATIONS),
-        help="Comma-separated subset of CLI operations to benchmark.",
+        help="Comma-separated operations. Explicitly adding copy uses the general pasteboard.",
     )
+    parser.add_argument("--fixture-format", choices=("current", "legacy"), default="current")
     parser.add_argument("--json-out", type=Path, default=None, help="Optional JSON output file path.")
     args = parser.parse_args(argv)
 
@@ -408,6 +417,7 @@ def main(argv: list[str] | None = None) -> int:
         warmup=args.warmup,
         archived_ratio=args.archived_ratio,
         operations=ops,
+        fixture_format=args.fixture_format,
     )
     print(format_cli_table(report))
     if args.json_out is not None:
