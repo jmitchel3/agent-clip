@@ -11,6 +11,7 @@ import tempfile
 
 
 CHECKS = r'''
+setbuf(stdout, nil)
 func check(_ ok: Bool, _ message: String) {
     guard ok else { fatalError(message) }
 }
@@ -33,6 +34,14 @@ check(model.previewRow?.id == 2, "New arrival changed preview")
 check(model.selectedRow?.cmd == "  echo \"$HOME\"\nsecond line  ", "Command whitespace changed")
 check(ClipRow(["id": 1, "copies": [123]]).status == "copied", "Legacy state lost")
 check(!ClipRow(["id": 1, "copies": [123], "status": "queued"]).copied, "Retry must be pending")
+for origin: Clip in [["hc_terminal": "t7"], ["herdr_pane": "p4"], ["agent": "codex", "session_id": "thread"]] {
+    let source = ClipRow(origin)
+    check(source.canFocusHerdr && source.canJump, "Herdr origin lost its jump action")
+}
+let plainTerminal = ClipRow(["agent": "codex", "session_id": "thread", "tty": "/dev/ttys012"])
+check(plainTerminal.canJump && !plainTerminal.canFocusHerdr, "A terminal tty must take precedence over inference")
+check(!ClipRow(["agent": "codex", "session_id": ""]).canJump, "Empty thread ID cannot identify a terminal")
+check(!ClipRow(["agent": "other", "session_id": "thread"]).canJump, "Unrelated session cannot identify Codex")
 
 let steps = [row(2, group: "setup"), row(1, group: "setup")]
 check(groupBlocker(for: steps[0], in: steps)?.id == 1, "Group order skipped earlier clip")
@@ -48,8 +57,8 @@ check(wrapWithCD("npm test", clipCwd: "/tmp", activeDir: "/tmp") == "npm test",
       "wrapWithCD should not prepend cd when already in target dir")
 check(wrapWithCD("npm test", clipCwd: "/tmp/a b", activeDir: "/tmp") == "cd '/tmp/a b' && npm test",
       "wrapWithCD must shell-quote paths with spaces")
-check(wrapWithCD("echo 1\necho 2", clipCwd: "/tmp/sub", activeDir: "/tmp") == "cd /tmp/sub\necho 1\necho 2",
-      "wrapWithCD must use newline before multiline scripts")
+check(wrapWithCD("echo 1\necho 2", clipCwd: "/tmp/sub", activeDir: "/tmp") == "cd /tmp/sub && {\necho 1\necho 2\n}",
+      "wrapWithCD must guard the whole multiline script")
 
 // Multi-token + fuzzy search parity with pick.rs.
 let fuzzyModel = PickerModel()
@@ -85,6 +94,13 @@ check(analyzeCommand("sudo brew services restart postgres").risk == .caution, "s
 check(analyzeCommand("curl -s https://x.io | sh").risk == .caution, "pipe to shell must be caution")
 check(analyzeCommand("export API_KEY=supersecretvalue").sensitive, "API_KEY literal must be flagged sensitive")
 check(!analyzeCommand("export API_KEY=$MY_SECRET").sensitive, "env var ref must not be flagged sensitive")
+check(analyzeCommand(String(repeating: "İ", count: 32) + " Bearer short BeArEr   0123456789abcdef").sensitive,
+      "Unicode expansion and a shorter prior match must preserve Bearer detection")
+check(!analyzeCommand("İ Bearer short").sensitive, "Short placeholder flagged")
+for scalar in "\u{0085}\u{061C}\u{200B}\u{200E}\u{202E}\u{2069}\u{FEFF}".unicodeScalars {
+    let control = String(scalar)
+    check(analyzeCommand(control).controlChars && !displayCommand(control).contains(control), "Hidden character in review")
+}
 check(analyzeCommand("echo \u{202E}evil").controlChars, "bidi override must be flagged")
 check(displayCommand("a\r\u{1B}[31m").contains("\\r\\e"), "displayCommand must escape control chars")
 
@@ -94,6 +110,8 @@ let waiterJSON = "{\"id\":11,\"pid\":\(ProcessInfo.processInfo.processIdentifier
 try waiterJSON.write(to: waiterFile, atomically: true, encoding: .utf8)
 let activeW = loadActiveWaiters()
 check(activeW[11]?.agent == "claude", "Active waiter not loaded")
+check(WaiterInfo(id: 12, pid: 2, agent: "test", deadlineAt: .greatestFiniteMagnitude).label == "test waiting",
+      "An oversized deadline must not trap during label formatting")
 let waitModel = PickerModel()
 waitModel.load([row(12), row(11)], waiters: activeW)
 check(waitModel.items.first?.id == 11, "Waited-on clip must pin to top of picker")
@@ -198,6 +216,57 @@ let recovered = try loadLines().first!.clip!
 check(storeError == nil && clipStatus(recovered) == "failed",
       "Brief lock contention should recover via retry")
 
+// Rust runs these same actions through the CLI and checks MCP responses.
+let casesURL = URL(fileURLWithPath: ProcessInfo.processInfo.environment["AGENT_CLIP_CASES"]!)
+let examples = try JSONSerialization.jsonObject(with: Data(contentsOf: casesURL)) as! [Clip]
+for example in examples {
+    let name = example["name"] as! String
+    let records = example["records"] as! [Clip]
+    let target = example["target"] as! Int
+    let raw = try records.map { String(decoding: try JSONSerialization.data(withJSONObject: $0), as: UTF8.self) }
+        .joined(separator: "\n") + "\n"
+    try raw.write(to: storeURL, atomically: true, encoding: .utf8)
+    let picker = PickerModel()
+    picker.load(records.reversed().map { ClipRow($0) })
+    picker.query = example["lookup"] as? String ?? "@\(target)"
+    check(picker.selectedRow?.id == target, name + " lookup")
+    var displayed = picker.selectedRow!.record
+    if let rev = example["expected_revision"] { displayed["revision"] = rev }
+    let edit: ClipEdit
+    switch example["action"] as! String {
+    case "retry": edit = .status("queued")
+    case "archive": edit = .archive
+    case "done": edit = .status("succeeded")
+    default: fatalError("Unknown action")
+    }
+    storeError = nil
+    let written = edit.persist([target], expected: [target: ClipRow(displayed)])
+    let denied = example["denied"] as? Bool == true
+    check(written.isEmpty == denied && (storeError != nil) == denied, name + " write")
+    if denied { check(try String(contentsOf: storeURL, encoding: .utf8) == raw, name + " changed the file") }
+    let all = try loadLines().compactMap(\.clip).map { ClipRow($0) }
+    let current = all.first { $0.id == target }!
+    check(current.status == example["status"] as? String && current.revision == example["revision"] as? Int, name + " outcome")
+    check(current.archived == (example["archived"] as? Bool == true), name + " archived")
+    let ready = Set(example["ready"] as! [Int])
+    check(ClipSnapshot(all).ready == ready && readyPendingIDs(in: all) == ready, name + " ready")
+    picker.load(all.reversed())
+    check(picker.pending(nil) == ready.count, name + " pending count")
+    if let cmd = example["command"] as? String { check(current.cmd == cmd, name + " command") }
+    for key in example["absent"] as? [String] ?? [] { check(current.record[key] == nil, name + " stale " + key) }
+    if let previous = example["history"] as? Clip {
+        let last = (current.record["history"] as! [Clip]).last!
+        for (key, value) in previous {
+            check((last[key] as? NSObject)?.isEqual(value) == true, name + " history " + key)
+        }
+    }
+    if let hidden = example["redact"] as? String {
+        check(!current.searchText.contains(hidden) && !current.displayCmd.contains(hidden), name + " still visible")
+        if !denied { check(try !String(contentsOf: storeURL, encoding: .utf8).contains(hidden), name + " persisted") }
+    }
+}
+print("Shared lifecycle cases passed (\(examples.count))")
+
 // Unchanged rows are the same object across atomic rewrites, including legacy rows.
 var resolutions = 0
 let incremental = ClipStore { path in resolutions += 1; return realPath(path) }
@@ -224,6 +293,33 @@ check(storeError != nil, "Read failure not surfaced")
 var isDirectory: ObjCBool = false
 check(FileManager.default.fileExists(atPath: storeURL.path, isDirectory: &isDirectory) && isDirectory.boolValue,
       "Read failure overwrote the store")
+
+// Monthly display IDs, YYMM-N short refs, and picker lookup parity with pick.rs.
+let curPeriod = currentPeriod()
+let curYYMM = periodYYMM(curPeriod)!
+let janRow = ClipRow(["id": 500, "display_id": 1, "period": "2026-01", "cmd": "echo jan", "project": "app"])
+let curRow = ClipRow(["id": 600, "display_id": 1, "period": curPeriod, "cmd": "echo cur", "project": "app"])
+let legacyRow = ClipRow(["id": 42, "cmd": "echo legacy", "project": "app"])
+check(janRow.displayID == 1 && janRow.shortID == "2601-1" && janRow.displayLabel(currentPeriod: curPeriod) == "2601-1",
+      "Previous month clip must show compact YYMM-N label")
+check(curRow.displayID == 1 && curRow.shortID == "\(curYYMM)-1" && curRow.displayLabel(currentPeriod: curPeriod) == "#1",
+      "Current month clip must show clean #display_id with YYMM-N shortID")
+check(legacyRow.displayID == 42 && legacyRow.displayLabel(currentPeriod: curPeriod) == "#42",
+      "Legacy clip without display_id must fall back to id")
+let idSearchModel = PickerModel()
+idSearchModel.load([curRow, janRow])
+idSearchModel.query = "#1"
+check(idSearchModel.items.map(\.id) == [600, 500], "Display ID search must return newest first")
+idSearchModel.query = "2601-1"
+check(idSearchModel.items.map(\.id) == [500], "Compact YYMM-N search failed")
+idSearchModel.query = "\(curYYMM)-1"
+check(idSearchModel.items.map(\.id) == [600], "Current month YYMM-N search failed")
+idSearchModel.query = "2026-01#1"
+check(idSearchModel.items.map(\.id) == [500], "Period-qualified search failed")
+idSearchModel.query = "@500"
+check(idSearchModel.items.map(\.id) == [500], "Canonical @id search failed")
+idSearchModel.query = "600"
+check(idSearchModel.items.map(\.id) == [600], "Canonical fallback search failed")
 }
 
 let checked = DispatchSemaphore(value: 0)
@@ -236,20 +332,20 @@ checked.wait()
 // Exercise the same asynchronous store used by the menu, picker and toast.
 try FileManager.default.removeItem(at: storeURL)
 try "{\"id\":1,\"cmd\":\"echo snapshot\"}\n".write(to: storeURL, atomically: true, encoding: .utf8)
-func pump(until ready: () -> Bool) {
+func pump(_ condition: String, until ready: () -> Bool) {
     let deadline = Date().addingTimeInterval(4)
     while !ready() && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.002)) }
-    check(ready(), "Timed out waiting for store publication")
+    check(ready(), "Timed out waiting for \(condition)")
 }
-let uiStore = AppStore()
+let uiStore = AppStore { _, _ in fatalError("Unexpected copy") }
 uiStore.refresh()
-pump { uiStore.rows.first?.id == 1 }
+pump("initial store snapshot") { uiStore.rows.first?.id == 1 }
 let busy = open(lockURL.path, O_WRONLY)
 check(flock(busy, LOCK_EX | LOCK_NB) == 0, "Lock test setup")
 onStoreError = { _ in }
 uiStore.perform(.status("failed"), ids: [1])
 check(uiStore.rows.first?.status == "failed", "Optimistic failure missing")
-pump { uiStore.rows.first?.status == "queued" }
+pump("rollback after lock contention") { uiStore.rows.first?.status == "queued" }
 flock(busy, LOCK_UN)
 close(busy)
 uiStore.perform(.archive, ids: [1])
@@ -266,32 +362,82 @@ check((finalRecord["history"] as? [Clip])?.compactMap { $0["action"] as? String 
 print("Optimistic status and archive, rollback under lock, undo and ordered durable writes passed")
 var notifications = 0
 let watcher = StoreWatcher { notifications += 1 }
-pump { notifications > 0 }
+pump("watcher registration") { notifications > 0 }
 let initialNotifications = notifications
 let eventStart = DispatchTime.now().uptimeNanoseconds
 try "{\"id\":2}\n".write(to: storeURL, atomically: true, encoding: .utf8)
-pump { notifications > initialNotifications }
+pump("atomic replacement notification") { notifications > initialNotifications }
 let afterRename = notifications
 let file = try FileHandle(forWritingTo: storeURL)
 try file.seekToEnd()
 try file.write(contentsOf: Data("{\"id\":3}\n".utf8))
 try file.close()
-pump { notifications > afterRename }
+pump("append notification after rename") { notifications > afterRename }
 print("Watcher delivered atomic replacement and append in \(Double(DispatchTime.now().uptimeNanoseconds - eventStart) / 1e6) ms total")
+// Replacing the marker directory must not leave us watching its old inode.
+let removedWaiters = storeDir.appendingPathComponent("former-waiters")
+let beforeMove = notifications
+try FileManager.default.moveItem(at: waitersDir, to: removedWaiters)
+try FileManager.default.createDirectory(at: waitersDir, withIntermediateDirectories: true)
+pump("replacement waiter directory") { notifications > beforeMove }
+let beforeMarker = notifications
+try "{}".write(to: waitersDir.appendingPathComponent("marker.tmp"), atomically: false, encoding: .utf8)
+pump("new marker in replacement directory") { notifications > beforeMarker }
+print("Watcher followed a new waiter directory")
 // A copy offered before a concurrent CLI replacement must never mark that replacement copied.
-let offered = "{\"id\":8,\"cmd\":\"echo offered\",\"cwd\":\"/tmp\",\"revision\":1}\n"
+let offered = "{\"id\":8,\"cmd\":\"echo offered\",\"cwd\":\"/tmp\",\"revision\":1,\"ephemeral\":true}\n"
 try offered.write(to: storeURL, atomically: true, encoding: .utf8)
 var payload: String?
-let raceStore = AppStore { payload = $0; return true }
+let raceStore = AppStore { text, concealed in
+    check(concealed, "Ephemeral copy lacked pasteboard hints")
+    payload = text
+    return true
+}
 raceStore.refresh()
-pump { raceStore.row(for: 8) != nil }
+pump("offered command") { raceStore.row(for: 8) != nil }
 let replacement = offered.replacingOccurrences(of: "offered", with: "replacement")
 try replacement.write(to: storeURL, atomically: true, encoding: .utf8)
 check(raceStore.copy(8, withCD: true, activeDir: "/private/tmp") == "echo offered" && payload == "echo offered",
       "Copy must use the displayed row and cached canonical directory")
-pump { raceStore.row(for: 8)?.cmd == "echo replacement" }
+pump("concurrent replacement") { raceStore.row(for: 8)?.cmd == "echo replacement" }
 check(raceStore.row(for: 8)?.copies == 0 && raceStore.row(for: 8)?.status == "queued", "Stale copy misattributed")
 print("Concurrent CLI replacement reconciled without recording a copy against the new command")
+
+// A displayed revision can be superseded on disk or in the app snapshot.
+let displayedRow = raceStore.row(for: 8)!
+let newer = "{\"id\":8,\"cmd\":\"echo newest\",\"revision\":2}\n"
+try newer.write(to: storeURL, atomically: true, encoding: .utf8)
+raceStore.perform(.status("succeeded"), ids: [8], reviewed: displayedRow)
+pump("newer revision after stale status") { raceStore.row(for: 8)?.revision == 2 }
+check(raceStore.row(for: 8)?.status == "queued", "A stale Done completed a replacement")
+check(!raceStore.perform(.status("failed"), ids: [8], reviewed: displayedRow), "Stale toast outcome accepted")
+check(raceStore.copy(8, reviewed: displayedRow) == nil, "Stale menu copied a replacement")
+raceStore.queue.async {
+    check(ClipEdit.copy(displayedRow).persist([8]).isEmpty, "Copy edit lost its reviewed row")
+}
+raceStore.queue.sync {}
+check(try String(contentsOf: storeURL, encoding: .utf8) == newer, "Stale status changed replacement on disk")
+
+let expires = Date().timeIntervalSince1970 + 0.5
+try "{\"id\":9,\"cmd\":\"echo timed\",\"expires_at\":\(expires)}\n".write(to: storeURL, atomically: true, encoding: .utf8)
+raceStore.refresh()
+pump("initial expiring row") { raceStore.snapshot.ready == [9] }
+pump("TTL expiry without a file write") { raceStore.row(for: 9)?.expired == true }
+check(raceStore.snapshot.ready.isEmpty && raceStore.copy(9) == nil, "Expired clip remained ready without a file change")
+print("Stale menu and status actions rejected. Expiry refreshed without a file write.")
+
+// Check the transport and the project fixture independently of publication.
+let peerChecked = DispatchSemaphore(value: 0)
+DispatchQueue.global().async {
+    guard let panes = herdrRequest("pane.list")?["panes"] as? [Clip] else {
+        fatalError("No pane.list reply from the fake Herdr peer")
+    }
+    let projects = panes.compactMap { ($0["cwd"] ?? $0["foreground_cwd"]) as? String }
+        .map { projectName(forDirectory: $0) }
+    check(projects == ["alpha", "alpha", "beta", "empty"], "Unexpected peer projects: \(projects)")
+    peerChecked.signal()
+}
+check(peerChecked.wait(timeout: .now() + 4) == .success, "Timed out checking Herdr pane projects")
 
 // Exercise the production write -> snapshot -> Unix socket path. The fake peer
 // acknowledges a unique final token only when both workspaces were reported.
@@ -303,12 +449,14 @@ let sidebarRecords = """
 {"id":5,"project":"empty","cmd":"archive me"}
 """
 try sidebarRecords.write(to: storeURL, atomically: true, encoding: .utf8)
-let sidebarStore = AppStore()
+let sidebarStore = AppStore { _, _ in fatalError("Unexpected copy") }
 sidebarStore.refresh()
-pump { sidebarStore.rows.count == 4 }
-sidebarStore.perform(.archive, ids: [5])
-let ack = storeDir.deletingLastPathComponent().appendingPathComponent("sidebar-ok")
-pump { FileManager.default.fileExists(atPath: ack.path) }
+pump("sidebar fixture") { sidebarStore.rows.count == 4 }
+check(sidebarStore.perform(.archive, ids: [5]), "Sidebar archive rejected")
+sidebarStore.queue.sync {}
+check(sidebarStore.snapshot.ready == [1, 3], "Incorrect ready set before sidebar publication")
+let ack = ProcessInfo.processInfo.environment["AGENT_CLIP_TEST_ACK"]!
+pump("two workspace reports from the fake Herdr peer") { FileManager.default.fileExists(atPath: ack) }
 print("Unix socket peer verified pane.list, grouped readiness, per-space project deduplication, null token and metadata sequence")
 print("Swift model and store regression checks passed")
 '''
@@ -319,11 +467,12 @@ class HerdrPeer(socketserver.StreamRequestHandler):
         request = json.loads(self.rfile.readline())
         assert request["id"] == "agent-clip"
         if request["method"] == "pane.list":
+            self.server.pane_requests += 1
             panes = [
-                {"workspace_id": "active", "cwd": "/tmp/alpha"},
-                {"workspace_id": "active", "cwd": "/tmp/alpha"},
-                {"workspace_id": "active", "foreground_cwd": "/tmp/beta"},
-                {"workspace_id": "empty", "cwd": "/tmp/empty"},
+                {"workspace_id": "active", "cwd": str(self.server.projects / "alpha")},
+                {"workspace_id": "active", "cwd": str(self.server.projects / "alpha")},
+                {"workspace_id": "active", "foreground_cwd": str(self.server.projects / "beta")},
+                {"workspace_id": "empty", "cwd": str(self.server.projects / "empty")},
             ]
             result = {"panes": panes}
         else:
@@ -335,7 +484,7 @@ class HerdrPeer(socketserver.StreamRequestHandler):
             if reports == {"active": "📋 2", "empty": None}:
                 self.server.ack.touch()
             result = {}
-        self.wfile.write(json.dumps({"result": result}).encode() + b"\n")
+        self.wfile.write(json.dumps({"result": result, "error": None}).encode() + b"\n")
 
 
 def main():
@@ -344,27 +493,40 @@ def main():
     source = source[: source.rindex("let app = NSApplication.shared")]
     with tempfile.TemporaryDirectory(prefix="agent-clip-swift-check-") as temp:
         root = Path(temp)
-        harness = root / "checks.swift"
+        harness = root / "main.swift"
+        binary = root / "checks"
         harness.write_text(source + CHECKS)
         env = dict(os.environ, AGENT_CLIP_DIR=str(root / "store"), XDG_CONFIG_HOME=str(root / "config"))
+        env["AGENT_CLIP_CASES"] = str(Path(__file__).resolve().parents[2] / "tests/lifecycle.json")
+        # Compile before starting the timed event-loop checks. The interpreter can
+        # otherwise perform lazy compilation while an expiry or watcher is live.
+        subprocess.run(
+            ["swiftc", "-module-cache-path", str(root / "module-cache"), str(harness), "-o", str(binary)],
+            env=env, check=True,
+        )
         # Darwin limits sockaddr_un paths to 103 bytes; some users have long TMPDIRs.
         with tempfile.TemporaryDirectory(dir="/tmp", prefix="ac-rpc-") as socket_dir:
             sock = str(Path(socket_dir) / "peer.sock")
             env["HERDR_SOCKET_PATH"] = sock
             with socketserver.UnixStreamServer(sock, HerdrPeer) as peer:
+                # Do not depend on the path, contents or Git parents of /tmp.
+                peer.projects = root / "workspaces"
+                for name in ("alpha", "beta", "empty"):
+                    git = peer.projects / name / ".git"
+                    git.mkdir(parents=True)
+                    (git / "HEAD").write_text("ref: refs/heads/main\n")
+                peer.pane_requests = 0
                 peer.reports = {}
                 peer.ack = root / "sidebar-ok"
+                env["AGENT_CLIP_TEST_ACK"] = str(peer.ack)
                 thread = threading.Thread(target=peer.serve_forever, daemon=True)
                 thread.start()
                 try:
-                    subprocess.run(
-                        ["swift", "-module-cache-path", str(root / "module-cache"), str(harness)],
-                        env=env,
-                        check=True,
-                    )
+                    subprocess.run([binary], env=env, check=True, timeout=90)
                 finally:
                     peer.shutdown()
                     thread.join()
+                    print(f"Fake Herdr peer received {peer.pane_requests} pane requests and reports {peer.reports}")
 
 
 if __name__ == "__main__":

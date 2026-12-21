@@ -1,0 +1,113 @@
+name: macOS
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: Architecture for native macOS tests
+        type: choice
+        default: macos-15
+        options:
+          - macos-15
+          - macos-15-intel
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    name: Build, test and package
+    # Both hosts build and inspect both slices. Run the automatic checks on
+    # Intel so Apple Silicon queue shortages cannot block every push.
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    timeout-minutes: 30
+    env:
+      PYTHONDONTWRITEBYTECODE: '1'
+      RUSTUP_TOOLCHAIN: 1.92.0
+      MACOSX_DEPLOYMENT_TARGET: '14.0'
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.13'
+      - name: Prepare toolchains
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt,clippy \
+            --target aarch64-apple-darwin,x86_64-apple-darwin
+          swiftc --version
+          rustc --version
+      - name: Fetch verified shell tools
+        working-directory: ${{ runner.temp }}
+        run: |
+          set -euo pipefail
+          # The upstream fish app includes a universal CLI. Extract it without
+          # installing the app or building either tool from source on Intel.
+          curl -fsSL --retry 3 -o fish.zip \
+            https://github.com/fish-shell/fish-shell/releases/download/4.9.3/fish-4.9.3.app.zip
+          echo '3619fa92d540ed0dff4816594429290550d21b92226e0523457e5f0242c5e9a8  fish.zip' | shasum -a 256 -c -
+          ditto -x -k fish.zip .
+          echo "$PWD/fish-4.9.3.app/Contents/Resources/base/usr/local/bin" >> "$GITHUB_PATH"
+
+          case "$(uname -m)" in
+            arm64)  arch=aarch64; sha=4ea9ce683eb2a3350fb87940161b0c2c15e5d98dff3f410860401c9c9664c11a ;;
+            x86_64) arch=x86_64; sha=31b90f7479ff233e612e5a30b8120bd16194bc7453e9dfdbec40328ad791850a ;;
+            *) exit 1 ;;
+          esac
+          curl -fsSL --retry 3 -o shellcheck.tar.xz \
+            "https://github.com/koalaman/shellcheck/releases/download/v0.12.0/shellcheck-v0.12.0.darwin.$arch.tar.xz"
+          echo "$sha  shellcheck.tar.xz" | shasum -a 256 -c -
+          tar -xJf shellcheck.tar.xz
+          echo "$PWD/shellcheck-v0.12.0" >> "$GITHUB_PATH"
+      - name: Rust and workflow contracts
+        working-directory: cli
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+      - name: Shell integrations
+        run: |
+          shellcheck --version
+          fish --version
+          shellcheck -x -P shell install.sh scripts/*.sh shell/*.bash herdr/*.sh
+          zsh -f shell/tests.zsh
+          /bin/bash --noprofile --norc shell/tests.bash
+          fish --no-config shell/tests.fish
+      - name: Swift models and fake Herdr peer
+        run: python3 app/tests/test_model.py
+      - name: Test AppKit actions on a private pasteboard and report latency
+        run: python3 app/tests/test_interactions.py --functional-only
+      - name: Stage release and test installation in a temporary home
+        run: |
+          scripts/package-macos.sh "$RUNNER_TEMP/dist" --universal
+          python3 tests/test_distribution.py "$RUNNER_TEMP/dist" -v
+      - name: Test terminal input, review races and expiry
+        env:
+          AGENT_CLIP_BIN: ${{ github.workspace }}/cli/target/release/agent-clip
+        run: python3 tests/test_terminal.py -v
+      - name: Measure legacy and current stores without clipboard access
+        run: |
+          python3 -W error::ResourceWarning bench/test_bench.py -v
+          for format in current legacy; do
+            python3 bench/run.py --no-build --refresh-only --fixture-format "$format" \
+              --warmup 1 --iterations 3 --sizes 200,2000,10000 \
+              --json-out "$RUNNER_TEMP/$format.json" --md-out "$RUNNER_TEMP/$format.md"
+            cat "$RUNNER_TEMP/$format.md" >> "$GITHUB_STEP_SUMMARY"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: agent-clip-macos-universal
+          path: |
+            ${{ runner.temp }}/dist/*
+            ${{ runner.temp }}/current.json
+            ${{ runner.temp }}/legacy.json
+          if-no-files-found: error
+          retention-days: 14
