@@ -87,6 +87,11 @@ func finish() {
     UserDefaults.standard.removeObject(forKey: "jumpToSession")
     store.queue.sync {}
     print("Herdr jumps passed for \(surface), copy newest, Copy + cd and the disabled setting")
+    // Reopening the picker starts on the newest clip, not on the one selected last time.
+    picker.prepare(project: nil, activeDirectory: nil)
+    picker.model.selection = 3
+    picker.prepare(project: nil, activeDirectory: nil)
+    precondition(picker.model.selection == 0 && picker.model.selectedRow?.id == id, "Picker reopened on an old selection")
     let host = delegate.toast.panel.contentView!
     delegate.toast.hide()
     precondition(delegate.toast.panel.contentView === host)

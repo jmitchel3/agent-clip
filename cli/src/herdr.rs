@@ -20,6 +20,7 @@ use std::time::Duration;
 const SOURCE: &str = "agent-clip";
 const SYNC_TIMEOUT: Duration = Duration::from_millis(250);
 const INTERACTIVE_TIMEOUT: Duration = Duration::from_secs(2);
+const HERDR_APP_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// `$HERDR_SOCKET_PATH` inside herdr, else the default session's socket if one is listening.
 pub fn socket() -> Option<PathBuf> {
@@ -476,18 +477,6 @@ fn is_generic_dir(path: &str) -> bool {
     false
 }
 
-fn is_path_under(child: &str, parent: &str) -> bool {
-    if child == parent {
-        return true;
-    }
-    let prefix = if parent.ends_with('/') {
-        parent.to_string()
-    } else {
-        format!("{parent}/")
-    };
-    child.starts_with(&prefix)
-}
-
 fn match_open_space<'a>(
     clip: &Value,
     term: Option<&str>,
@@ -554,19 +543,11 @@ fn match_open_space<'a>(
         let mut matches: usize = 0;
         for dir in &live_cwds {
             let mut t: u8 = 0;
-            if let Some(want) = clip_cwd.as_deref() {
-                if dir == want {
-                    t = 4;
-                } else if is_path_under(want, dir) || is_path_under(dir, want) {
-                    t = 3;
-                }
-            }
-            if t == 0 {
-                if let Some(proj) = clip_project {
-                    if project_of(dir).eq_ignore_ascii_case(proj) {
-                        t = 2;
-                    }
-                }
+            // A shared parent folder is not a match: it may hold unrelated projects.
+            if clip_cwd.as_deref() == Some(dir.as_str()) {
+                t = 3;
+            } else if clip_project.is_some_and(|proj| project_of(dir).eq_ignore_ascii_case(proj)) {
+                t = 2;
             }
             if t > 0 {
                 if t > tier {
@@ -586,11 +567,9 @@ fn match_open_space<'a>(
                 .map(|s| super::directory_identity(Path::new(s)))
                 .filter(|s| !is_generic_dir(s))
             {
-                if let Some(want) = clip_cwd.as_deref() {
-                    if folder == want || is_path_under(want, &folder) || is_path_under(&folder, want) {
-                        tier = 2;
-                        matches = 1;
-                    }
+                if clip_cwd.as_deref() == Some(folder.as_str()) {
+                    tier = 2;
+                    matches = 1;
                 }
                 if tier == 0 {
                     if let Some(proj) = clip_project {
@@ -686,11 +665,7 @@ impl FocusOutcome {
 }
 
 fn has_herdr_app_origin(clip: &Value) -> bool {
-    clip["hc_terminal"].is_string()
-        || clip["hc_space"].is_string()
-        || (clip["agent"] == "codex"
-            && !clip["tty"].is_string()
-            && clip["session_id"].as_str().is_some_and(|s| !s.is_empty()))
+    clip["hc_terminal"].is_string() || clip["hc_space"].is_string()
 }
 
 fn herdr_app_bin() -> PathBuf {
@@ -707,11 +682,27 @@ fn herdr_app_bin() -> PathBuf {
 }
 
 fn run_herdr_app(bin: &Path, args: &[&str]) -> Result<std::process::Output, String> {
-    Command::new(bin)
+    let child = Command::new(bin)
         .args(args)
         .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("herdr-app: {e}"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("herdr-app: {e}"))?;
+    let pid = child.id();
+    let (done, output) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = done.send(child.wait_with_output());
+    });
+    // A stuck Herdr must not leave the caller waiting forever.
+    match output.recv_timeout(HERDR_APP_TIMEOUT) {
+        Ok(out) => out.map_err(|e| format!("herdr-app: {e}")),
+        Err(_) => {
+            // SAFETY: plain signal to our own child, which the waiting thread has not reported as exited.
+            unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+            Err("herdr-app did not respond".into())
+        }
+    }
 }
 
 fn herdr_app_error(out: &std::process::Output) -> String {
@@ -822,7 +813,7 @@ fn focus_herdr_app(clip: &Value, term: Option<&str>) -> Result<FocusOutcome, Str
     let no_window = ls_output
         .as_ref()
         .is_ok_and(|o| !o.status.success() && String::from_utf8_lossy(&o.stderr).contains("no Herdr window"));
-    if !no_window {
+    if ls_output.is_ok() && !no_window {
         if let Some(term) = term {
             return focus_app_direct(&bin, term);
         }
@@ -872,12 +863,23 @@ pub fn focus_any_detailed(clip: &Value) -> Result<FocusOutcome, String> {
     if has_herdr_app_origin(clip) || clip["herdr_pane"].is_string() {
         return focus_detailed(clip);
     }
+    if clip["agent"] == "codex" && !clip["tty"].is_string() {
+        if let Ok(outcome) = focus_detailed(clip) {
+            return Ok(outcome);
+        }
+    }
     if let Some(tty) = clip["tty"].as_str().filter(|s| s.starts_with("/dev/")) {
         if let Some(which) = focus_tty_terminal(tty) {
             return Ok(match which {
                 "terminal" => FocusOutcome::TerminalApp,
                 _ => FocusOutcome::ITerm2,
             });
+        }
+        // Other terminals (Ghostty, for one) can't be selected by tty from here.
+        if tty_in_use(tty) {
+            return Err(
+                "the clip's terminal is still open, but this terminal app can't be focused from the CLI".into(),
+            );
         }
     }
     // Non-Herdr or legacy clip whose project has an open space in Herdr desktop app.
@@ -889,6 +891,15 @@ pub fn focus_any_detailed(clip: &Value) -> Result<FocusOutcome, String> {
 
 fn as_applescript_str(s: &str) -> String {
     format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// Whether any process still runs on this tty, so its tab is open.
+fn tty_in_use(tty: &str) -> bool {
+    Command::new("/bin/ps")
+        .args(["-o", "pid=", "-t", tty.trim_start_matches("/dev/")])
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|out| !out.stdout.trim_ascii().is_empty())
 }
 
 fn focus_tty_terminal(tty: &str) -> Option<&'static str> {

@@ -269,64 +269,39 @@ final class ClipStore {
 
     private(set) var rows: [ClipRow] = []
     private(set) var allRows: [ClipRow] = []
-    private(set) var hiddenOlderCount = 0
     private var stamp: [Int]?
     private var includedArchived = false
-    private var includedOlder = true
-    private var windowDaysLoaded = 0
-    private var pinnedLoaded: Set<Int> = []
     private var archivedLines: Set<Data> = []
-    private var staleLines: Set<Data> = []
     private var cache: [Data: ClipRow] = [:]
     private var paths: [String: String] = [:]
     private(set) var nextExpiry = Double.infinity
-    private(set) var nextStale = Double.infinity
 
     @discardableResult
-    func refresh(includeArchived: Bool = false, includeOlder: Bool = true,
-                 maxAgeDays: Int = 0, pinnedIDs: Set<Int> = []) -> Bool {
+    func refresh(includeArchived: Bool = false) -> Bool {
         precondition(!Thread.isMainThread)
-        let effectiveDays = includeOlder ? 0 : max(0, maxAgeDays)
         var st = stat()
         let now = stat(storeURL.path, &st) == 0
             ? [Int(st.st_ino), Int(st.st_size), st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec] : []
         let time = Date().timeIntervalSince1970
-        let filterChanged = includeArchived != includedArchived
-            || includeOlder != includedOlder
-            || effectiveDays != windowDaysLoaded
-            || (effectiveDays > 0 && pinnedIDs != pinnedLoaded)
-        guard now != stamp || filterChanged || time >= nextExpiry || time >= nextStale else { return false }
+        guard now != stamp || includeArchived != includedArchived || time >= nextExpiry else { return false }
         let data: Data
         do { data = try Data(contentsOf: storeURL) }
         catch let e as NSError where e.domain == NSCocoaErrorDomain && e.code == NSFileReadNoSuchFileError { data = Data() }
         catch { reportStoreError(error); return false }
-        let windowSecs = Double(effectiveDays) * 86_400.0
-        let cutoff = effectiveDays > 0 ? time - windowSecs : 0
-        // Reuse stale line cache only when the window did not widen or change pinned waiters.
-        let canReuseStale = effectiveDays > 0 && effectiveDays == windowDaysLoaded && pinnedIDs == pinnedLoaded
         var live: [Data: ClipRow] = [:]
         var ordered: [ClipRow] = []
         var archived: Set<Data> = []
-        var stale: Set<Data> = []
         var usedPaths: [String: String] = [:]
         var expiry = Double.infinity
-        var staleDeadline = Double.infinity
         for bytes in data.split(separator: UInt8(ascii: "\n")) {
             if !includeArchived && archivedLines.contains(bytes) { archived.insert(bytes); continue }
-            if canReuseStale && staleLines.contains(bytes) { stale.insert(bytes); continue }
             let row: ClipRow
             if let hit = cache[bytes], hit.expiration > time || hit.expired {
                 row = hit
             } else {
                 guard let c = (try? JSONSerialization.jsonObject(with: bytes)) as? Clip,
                       clipID(c) >= 0 else { continue }
-                let isArchived = c["archived"] as? Bool == true
-                if !includeArchived && isArchived { archived.insert(bytes); continue }
-                let actTS = clipActivityTS(c)
-                if effectiveDays > 0 && !isArchived && actTS > 0 && actTS < cutoff && !pinnedIDs.contains(clipID(c)) {
-                    stale.insert(bytes)
-                    continue
-                }
+                if !includeArchived && c["archived"] as? Bool == true { archived.insert(bytes); continue }
                 let cwd = c["cwd"] as? String ?? ""
                 let canonical = usedPaths[cwd] ?? paths[cwd] ?? resolvePath(cwd)
                 row = ClipRow(c, canonicalCWD: canonical, now: time)
@@ -334,35 +309,41 @@ final class ClipStore {
             if row.archived {
                 archived.insert(bytes)
                 if !includeArchived { continue }
-            } else if effectiveDays > 0 && row.activityTS > 0 && row.activityTS < cutoff && !pinnedIDs.contains(row.id) {
-                stale.insert(bytes)
-                continue
             }
             usedPaths[row.cwd ?? ""] = row.canonicalCWD
             if !row.expired { expiry = min(expiry, row.expiration) }
-            if effectiveDays > 0 && !row.archived && row.activityTS > 0 && !pinnedIDs.contains(row.id) {
-                staleDeadline = min(staleDeadline, row.activityTS + windowSecs)
-            }
             live[bytes] = row
             ordered.append(row)
         }
         archivedLines = archived
-        staleLines = stale
-        hiddenOlderCount = stale.count
         paths = usedPaths
         cache = live
         stamp = now
         nextExpiry = expiry
-        nextStale = staleDeadline
         includedArchived = includeArchived
-        includedOlder = includeOlder
-        windowDaysLoaded = effectiveDays
-        pinnedLoaded = effectiveDays > 0 ? pinnedIDs : []
         allRows = ordered
         rows = ordered.filter { !$0.archived }
         return true
     }
 
+}
+
+/// Clips outside the active window, and when the next visible one leaves it. This only affects
+/// what is displayed: ordering, lookup and counts always use every unarchived clip.
+func olderClips(_ rows: [ClipRow], days: Int, pinned: Set<Int>, now: Double) -> (ids: Set<Int>, next: Double) {
+    guard days > 0 else { return ([], .infinity) }
+    var ids: Set<Int> = []
+    var next = Double.infinity
+    for row in rows where row.activityTS > 0 && !pinned.contains(row.id) {
+        let deadline = row.activityTS + Double(days) * 86_400
+        if deadline <= now { ids.insert(row.id) } else { next = min(next, deadline) }
+    }
+    guard !ids.isEmpty else { return (ids, next) }
+    // Keep an old step visible while it is what a recent step is waiting for.
+    let groups = GroupIndex(rows)
+    let blockers = rows.filter { $0.group != nil && $0.pending && !ids.contains($0.id) }
+        .compactMap { groups.blocker(for: $0)?.id }
+    return (ids.subtracting(blockers), next)
 }
 
 /// Watches the store directory (atomic renames), waiters directory, and the file itself (appends)
@@ -841,13 +822,6 @@ enum HerdrTarget: Equatable {
     case spaceOpen(spaceID: String, spaceName: String)
     case terminalAndSpaceClosed(spaceName: String?)
     case none
-
-    var canSwitchHerdr: Bool {
-        switch self {
-        case .liveTerminal, .terminalClosedSpaceOpen, .spaceOpen: return true
-        case .terminalAndSpaceClosed, .none: return false
-        }
-    }
 }
 
 enum JumpFeedback: Equatable {
@@ -873,6 +847,10 @@ private func herdrAppBinaryURL() -> URL? {
     return candidates.first { FileManager.default.isExecutableFile(atPath: $0.path) }
 }
 
+private let herdrAppTimeout: Double = {
+    ProcessInfo.processInfo.environment["AGENT_CLIP_HERDR_APP_TIMEOUT"].flatMap(Double.init) ?? 3
+}()
+
 private func runHerdrApp(_ args: [String]) -> (ok: Bool, stdout: Data, stderr: String) {
     precondition(!Thread.isMainThread)
     guard let bin = herdrAppBinaryURL() else { return (false, Data(), "herdr-app not installed") }
@@ -885,17 +863,22 @@ private func runHerdrApp(_ args: [String]) -> (ok: Bool, stdout: Data, stderr: S
     p.standardOutput = outPipe
     p.standardError = errPipe
     do { try p.run() } catch { return (false, Data(), error.localizedDescription) }
-    var errData = Data()
-    let errDone = DispatchSemaphore(value: 0)
-    DispatchQueue.global(qos: .utility).async {
-        errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-        errDone.signal()
+    final class Output { var data = Data() }
+    let out = Output(), err = Output()
+    let readers = DispatchGroup()
+    for (pipe, output) in [(outPipe, out), (errPipe, err)] {
+        DispatchQueue.global(qos: .userInitiated).async(group: readers) {
+            output.data = pipe.fileHandleForReading.readDataToEndOfFile()
+        }
     }
-    let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-    errDone.wait()
+    // A stuck Herdr must not block jumps or later refreshes.
+    guard readers.wait(timeout: .now() + herdrAppTimeout) == .success else {
+        kill(p.processIdentifier, SIGKILL)
+        return (false, Data(), "herdr-app did not respond")
+    }
     p.waitUntilExit()
-    let errText = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
-    return (p.terminationStatus == 0, outData, errText)
+    let errText = String(decoding: err.data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+    return (p.terminationStatus == 0, out.data, errText)
 }
 
 private func collectSubAgents(_ raw: Any?) -> [String] {
@@ -939,12 +922,6 @@ private func isGenericDirPath(_ path: String, homePath: String) -> Bool {
     path.isEmpty || path == "/" || path == homePath
 }
 
-private func isPathUnder(_ child: String, _ parent: String) -> Bool {
-    if child == parent { return true }
-    let prefix = parent.hasSuffix("/") ? parent : parent + "/"
-    return child.hasPrefix(prefix)
-}
-
 struct HerdrDesktopState: Equatable {
     struct LiveTerminalInfo: Equatable {
         let spaceID: String
@@ -967,7 +944,8 @@ struct HerdrDesktopState: Equatable {
         spaceFolderFallback: [:],
         codexThreadsBySession: [:],
         focusedDirectory: nil,
-        homePath: ""
+        homePath: "",
+        loadedAt: 0
     )
 
     let available: Bool
@@ -980,9 +958,11 @@ struct HerdrDesktopState: Equatable {
     let codexThreadsBySession: [String: String]
     let focusedDirectory: String?
     let homePath: String
+    let loadedAt: Double
 
     static func load(includeStatus: Bool = true) -> HerdrDesktopState {
         precondition(!Thread.isMainThread)
+        let loadedAt = Date().timeIntervalSince1970
         let lsRes = runHerdrApp(["ls"])
         guard lsRes.ok,
               let lsObj = (try? JSONSerialization.jsonObject(with: lsRes.stdout)) as? [String: Any],
@@ -1104,7 +1084,8 @@ struct HerdrDesktopState: Equatable {
             spaceFolderFallback: spaceFolderFallback,
             codexThreadsBySession: codexMap,
             focusedDirectory: focusedDir,
-            homePath: homePath
+            homePath: homePath,
+            loadedAt: loadedAt
         )
     }
 
@@ -1167,11 +1148,9 @@ struct HerdrDesktopState: Equatable {
     func resolve(for row: ClipRow) -> HerdrTarget {
         guard available else { return .none }
         let effectiveTerm: String? = row.hcTerminal ?? {
-            guard row.tty == nil, row.agent == "codex", let sid = row.sessionID else { return nil }
+            guard row.tty == nil, row.herdrPane == nil, row.agent == "codex", let sid = row.sessionID else { return nil }
             return codexThreadsBySession[sid]
         }()
-        let isHerdrOrigin = row.hcTerminal != nil || row.hcSpace != nil ||
-            (row.tty == nil && row.agent == "codex" && row.sessionID != nil)
 
         if let term = effectiveTerm, let loc = liveTerminals[term] {
             return .liveTerminal(
@@ -1181,16 +1160,15 @@ struct HerdrDesktopState: Equatable {
             )
         }
 
-        if let space = matchOpenSpace(for: row, term: effectiveTerm) {
-            return isHerdrOrigin
-                ? .terminalClosedSpaceOpen(spaceID: space.id, spaceName: space.name)
-                : .spaceOpen(spaceID: space.id, spaceName: space.name)
+        // Only a recorded Herdr origin can be reported closed, and only by a newer listing.
+        if row.hcTerminal != nil || row.hcSpace != nil {
+            guard row.ts <= loadedAt else { return .none }
+            return openSpace(for: row).map { .terminalClosedSpaceOpen(spaceID: $0.id, spaceName: $0.name) }
+                ?? .terminalAndSpaceClosed(spaceName: row.hcSpaceName)
         }
-
-        if isHerdrOrigin {
-            return .terminalAndSpaceClosed(spaceName: row.hcSpaceName)
-        }
-        return .none
+        // A clip with its own pane or tty, or an unidentified Codex session, may still have a live terminal.
+        guard !row.canJump, let space = openSpace(for: row) else { return .none }
+        return .spaceOpen(spaceID: space.id, spaceName: space.name)
     }
 
     func openSpace(forProject project: String) -> HerdrAppSpace? {
@@ -1229,11 +1207,12 @@ struct HerdrDesktopState: Equatable {
         return best?.space
     }
 
-    private func matchOpenSpace(for row: ClipRow, term: String?) -> HerdrAppSpace? {
+    /// The space a clip came from, else an open one in the same directory or project.
+    func openSpace(for row: ClipRow) -> HerdrAppSpace? {
         // 1. Exact saved space ID from clip origin.
         if let saved = row.hcSpace, let space = spacesByID[saved] { return space }
         // 2. Finished terminal record still present in herdr-core's terminals.json.
-        if let term, let sid = coreByAddress[term]?.spaceID, let space = spacesByID[sid] { return space }
+        if let term = row.hcTerminal, let sid = coreByAddress[term]?.spaceID, let space = spacesByID[sid] { return space }
         // 3. Match open local spaces by live terminal directories (space.folder goes stale).
         let wantCWD = isGenericDirPath(row.canonicalCWD, homePath: homePath) ? nil : row.canonicalCWD
         let wantProject = (!row.project.isEmpty && row.project != "system" && row.project != "misc") ? row.project : nil
@@ -1246,11 +1225,10 @@ struct HerdrDesktopState: Equatable {
             var matches = 0
             for item in cwds {
                 var t = 0
-                if let wantCWD {
-                    if item.cwd == wantCWD { t = 4 }
-                    else if isPathUnder(wantCWD, item.cwd) || isPathUnder(item.cwd, wantCWD) { t = 3 }
-                }
-                if t == 0, let wantProject, item.project.caseInsensitiveCompare(wantProject) == .orderedSame {
+                // A shared parent folder is not a match: it may hold unrelated projects.
+                if let wantCWD, item.cwd == wantCWD {
+                    t = 3
+                } else if let wantProject, item.project.caseInsensitiveCompare(wantProject) == .orderedSame {
                     t = 2
                 }
                 if t > 0 {
@@ -1259,7 +1237,7 @@ struct HerdrDesktopState: Equatable {
                 }
             }
             if tier == 0, cwds.isEmpty, let fallback = spaceFolderFallback[space.id] {
-                if let wantCWD, (fallback.cwd == wantCWD || isPathUnder(wantCWD, fallback.cwd) || isPathUnder(fallback.cwd, wantCWD)) {
+                if let wantCWD, fallback.cwd == wantCWD {
                     tier = 2; matches = 1
                 } else if let wantProject, fallback.project.caseInsensitiveCompare(wantProject) == .orderedSame {
                     tier = 1; matches = 1
@@ -1298,7 +1276,7 @@ final class HerdrDesktopMonitor {
         onUpdate?(state)
     }
 
-    func refreshAsync(includeStatus: Bool = false, completion: ((HerdrDesktopState) -> Void)? = nil) {
+    func refreshAsync(includeStatus: Bool = false) {
         dispatchPrecondition(condition: .onQueue(.main))
         guard !refreshing else {
             refreshAgain = true
@@ -1312,15 +1290,13 @@ final class HerdrDesktopMonitor {
                 let repeatRefresh = self.refreshAgain
                 self.refreshAgain = false
                 self.publish(state)
-                completion?(state)
                 if repeatRefresh { self.refreshAsync(includeStatus: includeStatus) }
             }
         }
     }
 }
 
-func herdrFocusedDirectory() -> String? {
-    let desktop = HerdrDesktopState.load(includeStatus: true)
+func herdrFocusedDirectory(_ desktop: HerdrDesktopState = .load(includeStatus: true)) -> String? {
     if let dir = desktop.focusedDirectory, !dir.isEmpty { return dir }
     guard let panes = herdrRequest("pane.list")?["panes"] as? [Clip] else { return nil }
     let focused = panes.first { ($0["focused"] as? Bool) == true || ($0["is_focused"] as? Bool) == true } ?? panes.first
@@ -1561,7 +1537,9 @@ func focusHerdrSpace(spaceID: String, spaceName: String, onFeedback: ((JumpFeedb
 
 /// Brings forward the session that queued a clip: its Herdr desktop terminal/space,
 /// herdr TUI pane, or its terminal tab. Never falls back to a recycled tty for Herdr clips.
+/// `guessSpace` allows an open space for the same project once the terminal cannot be found.
 func jumpToOrigin(_ row: ClipRow,
+                  guessSpace: Bool = true,
                   onState: ((HerdrDesktopState) -> Void)? = nil,
                   onFeedback: ((JumpFeedback) -> Void)? = nil) {
     let frontPID = NSWorkspace.shared.frontmostApplication?.processIdentifier
@@ -1607,31 +1585,27 @@ func jumpToOrigin(_ row: ClipRow,
             }
             return
 
-        case let .spaceOpen(spaceID, spaceName):
-            if runHerdrApp(["do", "space.select", "--id", spaceID]).ok {
-                activateHerdrApp()
-                DispatchQueue.main.async { onFeedback?(.focusedSpace(spaceName: spaceName, terminalClosed: false)) }
-            } else {
-                DispatchQueue.main.async { onFeedback?(.unavailable("Could not switch to Herdr space \(spaceName)")) }
-            }
-            return
-
         case let .terminalAndSpaceClosed(spaceName):
             DispatchQueue.main.async { onFeedback?(.terminalAndSpaceClosed(spaceName: spaceName)) }
             return
 
-        case .none:
+        case .spaceOpen, .none:
             break
         }
 
-        // Herdr TUI pane (or fallback when Herdr desktop app isn't running).
-        if row.herdrPane != nil, let p = cliProcess(["focus", "@\(row.id)"]) {
+        // Herdr TUI pane, or a Herdr app too old to list its terminals.
+        if row.herdrPane != nil || (!herdrState.available && row.canFocusHerdr), let p = cliProcess(["focus", "@\(row.id)"]) {
             let out = Pipe()
             p.standardOutput = out
             if (try? p.run()) != nil {
                 let which = String(decoding: out.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
                     .trimmingCharacters(in: .whitespacesAndNewlines)
                 p.waitUntilExit()
+                if p.terminationStatus == 0, which.hasPrefix("herdr-app") {
+                    activateHerdrApp()
+                    DispatchQueue.main.async { onFeedback?(.focusedTerminal(spaceName: nil, tabName: nil)) }
+                    return
+                }
                 if p.terminationStatus == 0, which == "herdr", let client = herdrClientTTY(preferred: frontPID),
                    let app = hostApp(ofTTY: client) {
                     revealTerminal(tty: client, app: app, cwd: nil)
@@ -1649,12 +1623,18 @@ func jumpToOrigin(_ row: ClipRow,
             return
         }
 
-        guard let tty = row.tty, let app = hostApp(ofTTY: tty) else {
-            DispatchQueue.main.async { onFeedback?(.unavailable("Origin terminal is closed or unavailable")) }
+        if let tty = row.tty, let app = hostApp(ofTTY: tty) {
+            revealTerminal(tty: tty, app: app, cwd: row.cwd)
+            DispatchQueue.main.async { onFeedback?(.focusedExternal) }
             return
         }
-        revealTerminal(tty: tty, app: app, cwd: row.cwd)
-        DispatchQueue.main.async { onFeedback?(.focusedExternal) }
+        if guessSpace, let space = herdrState.openSpace(for: row) {
+            focusHerdrSpace(spaceID: space.id, spaceName: space.name, onFeedback: onFeedback)
+            return
+        }
+        let message = row.canJump && row.tty == nil && row.herdrPane == nil
+            ? "Could not identify the terminal that queued this" : "Origin terminal is closed or unavailable"
+        DispatchQueue.main.async { onFeedback?(.unavailable(message)) }
     }
 }
 
@@ -2055,47 +2035,54 @@ func writeClipboardText(_ text: String, to pasteboard: NSPasteboard, concealed: 
 }
 
 struct ClipSnapshot {
+    /// Every loaded clip, including the ones the active window hides.
+    let loaded: [ClipRow]
+    let hiddenIDs: Set<Int>
+    let hidden: [ClipRow]
+    /// Displayed clips, with archived ones when they are loaded.
     let allRows: [ClipRow]
     let rows: [ClipRow]
+    // Lookup, group order and readiness cover hidden clips too.
     let byID: [Int: ClipRow]
     let groups: GroupIndex
     let ready: Set<Int>
+    // Displayed clips only.
     let pendingByProject: [String: Int]
     let pendingTotal: Int
     let projectCounts: [String: Int]
 
-    init(_ allRows: [ClipRow]) {
-        self.allRows = allRows
+    init(_ loaded: [ClipRow], hiddenIDs: Set<Int> = []) {
         var active: [ClipRow] = []
-        active.reserveCapacity(allRows.count)
+        active.reserveCapacity(loaded.count)
         var byID: [Int: ClipRow] = [:]
-        byID.reserveCapacity(allRows.count)
-        var projectCounts: [String: Int] = [:]
-        for row in allRows where !row.archived {
+        byID.reserveCapacity(loaded.count)
+        for row in loaded where !row.archived {
             active.append(row)
             if byID[row.id] == nil { byID[row.id] = row }
-            projectCounts[row.project, default: 0] += 1
         }
         let index = GroupIndex(active)
+        let hides = { (row: ClipRow) in !row.archived && hiddenIDs.contains(row.id) }
+        let rows = hiddenIDs.isEmpty ? active : active.filter { !hides($0) }
         var ready: Set<Int> = []
+        for row in active where row.pending && index.blocker(for: row) == nil { ready.insert(row.id) }
         var pendingByProject: [String: Int] = [:]
-        var pendingTotal = 0
-        for row in active where row.pending && index.blocker(for: row) == nil {
-            ready.insert(row.id)
-            pendingByProject[row.project, default: 0] += 1
-            pendingTotal += 1
+        var projectCounts: [String: Int] = [:]
+        for row in rows {
+            projectCounts[row.project, default: 0] += 1
+            if ready.contains(row.id) { pendingByProject[row.project, default: 0] += 1 }
         }
-        self.rows = active
-        self.byID = byID
-        self.groups = index
-        self.ready = ready
-        self.pendingByProject = pendingByProject
-        self.pendingTotal = pendingTotal
-        self.projectCounts = projectCounts
+        self.init(loaded: loaded, hiddenIDs: hiddenIDs, hidden: hiddenIDs.isEmpty ? [] : active.filter(hides),
+                  allRows: hiddenIDs.isEmpty ? loaded : loaded.filter { !hides($0) }, rows: rows,
+                  byID: byID, groups: index, ready: ready, pendingByProject: pendingByProject,
+                  pendingTotal: pendingByProject.values.reduce(0, +), projectCounts: projectCounts)
     }
 
-    private init(allRows: [ClipRow], rows: [ClipRow], byID: [Int: ClipRow], groups: GroupIndex,
-                 ready: Set<Int>, pendingByProject: [String: Int], pendingTotal: Int, projectCounts: [String: Int]) {
+    private init(loaded: [ClipRow], hiddenIDs: Set<Int>, hidden: [ClipRow], allRows: [ClipRow], rows: [ClipRow],
+                 byID: [Int: ClipRow], groups: GroupIndex, ready: Set<Int>,
+                 pendingByProject: [String: Int], pendingTotal: Int, projectCounts: [String: Int]) {
+        self.loaded = loaded
+        self.hiddenIDs = hiddenIDs
+        self.hidden = hidden
         self.allRows = allRows
         self.rows = rows
         self.byID = byID
@@ -2106,24 +2093,19 @@ struct ClipSnapshot {
         self.projectCounts = projectCounts
     }
 
-    /// Fast O(1)-index update for an optimistic copy on a single active clip:
-    /// copying never alters GroupIndex (which depends only on archived and succeeded).
+    /// Fast update for an optimistic copy of one displayed clip: copying never alters
+    /// GroupIndex, which depends only on archived and succeeded.
     func updatingCopiedRow(_ next: ClipRow, from previous: ClipRow) -> ClipSnapshot? {
-        guard !previous.archived, !next.archived, previous.id == next.id,
+        guard !previous.archived, !next.archived, previous.id == next.id, !hiddenIDs.contains(next.id),
               previous.project == next.project, previous.group == next.group else { return nil }
-        var nextAll = allRows
-        var replaced = false
-        for i in nextAll.indices where nextAll[i].id == next.id {
-            nextAll[i] = next
-            replaced = true
-            break
+        func replacing(_ list: [ClipRow]) -> [ClipRow]? {
+            guard let i = list.firstIndex(where: { $0.id == next.id }) else { return nil }
+            var copy = list
+            copy[i] = next
+            return copy
         }
-        guard replaced else { return nil }
-        var nextRows = rows
-        for i in nextRows.indices where nextRows[i].id == next.id {
-            nextRows[i] = next
-            break
-        }
+        guard let nextLoaded = replacing(loaded), let nextAll = replacing(allRows),
+              let nextRows = replacing(rows) else { return nil }
         var nextByID = byID
         nextByID[next.id] = next
         var nextReady = ready
@@ -2136,10 +2118,29 @@ struct ClipSnapshot {
             else { nextPendingByProject[next.project] = cur - 1 }
         }
         return ClipSnapshot(
-            allRows: nextAll, rows: nextRows, byID: nextByID, groups: groups,
-            ready: nextReady, pendingByProject: nextPendingByProject,
+            loaded: nextLoaded, hiddenIDs: hiddenIDs, hidden: hidden, allRows: nextAll, rows: nextRows,
+            byID: nextByID, groups: groups, ready: nextReady, pendingByProject: nextPendingByProject,
             pendingTotal: nextPendingTotal, projectCounts: projectCounts
         )
+    }
+}
+
+/// Decides which clips are news after a store change. Readiness covers clips the active window
+/// hides, so changing what is displayed never announces old clips.
+struct ToastArrivals {
+    private var ready: Set<Int> = []
+    private var hiddenActivity: [Int: Double] = [:]
+
+    mutating func update(_ snapshot: ClipSnapshot) -> Set<Int> {
+        // An agent queueing a hidden clip again makes it active, and that is news.
+        let revived = hiddenActivity.filter { id, last in
+            snapshot.ready.contains(id) && snapshot.byID[id].map { $0.activityTS > last } == true
+        }
+        let news = snapshot.ready.subtracting(ready).union(revived.keys)
+        ready = snapshot.ready
+        hiddenActivity = [:]
+        for row in snapshot.hidden where ready.contains(row.id) { hiddenActivity[row.id] = row.activityTS }
+        return news
     }
 }
 
@@ -2164,9 +2165,9 @@ final class AppStore {
     private var reading = false
     private var readAgain = false
     private var includedArchived = false
-    private var includedOlder = false
+    private(set) var includedOlder = false
     private(set) var activeWindowDays = 0
-    private(set) var hiddenOlderCount = 0
+    var hiddenOlderCount: Int { snapshot.hiddenIDs.count }
     private var persistedUndo: [Int: ClipRow] = [:] // accessed only on queue
     private var undoRows: [Int: ClipRow] = [:]
     var undoIDs: Set<Int> { Set(undoRows.keys) }
@@ -2230,38 +2231,35 @@ final class AppStore {
         queue.async {
             let sequence = Int64(Date().timeIntervalSince1970 * 1000)
             let waiters = loadActiveWaiters()
-            let pinnedIDs = Set(waiters.keys)
             let hitExpiry = self.disk.nextExpiry <= Date().timeIntervalSince1970
-            let changed = self.disk.refresh(
-                includeArchived: archived,
-                includeOlder: older || windowDays == 0,
-                maxAgeDays: windowDays,
-                pinnedIDs: pinnedIDs
-            )
+            let changed = self.disk.refresh(includeArchived: archived)
+            let older = olderClips(self.disk.rows, days: older ? 0 : windowDays, pinned: Set(waiters.keys),
+                                   now: Date().timeIntervalSince1970)
             if self.sidebarDirty || (changed && hitExpiry) {
                 self.sidebarDirty = false
                 self.sidebar.submit(self.disk.rows, sequence: sequence)
             }
-            if changed { self.diskSnapshot = ClipSnapshot(self.disk.allRows) }
+            if changed || older.ids != self.diskSnapshot.hiddenIDs {
+                self.diskSnapshot = ClipSnapshot(self.disk.allRows, hiddenIDs: older.ids)
+            }
             let snapshot = self.diskSnapshot
-            let hiddenOlder = self.disk.hiddenOlderCount
             let nextWaiter = waiters.values.map(\.deadlineAt).filter { $0 > 0 }.min() ?? .infinity
             let retry = Date().timeIntervalSince1970 + 1
             let expiryDeadline = hitExpiry && !changed ? retry : self.disk.nextExpiry
-            let deadline = min(min(nextWaiter, expiryDeadline), self.disk.nextStale)
+            let deadline = min(nextWaiter, expiryDeadline, older.next)
             let undo = self.persistedUndo
-            let sameRows = displayed.allRows.elementsEqual(snapshot.allRows) { $0.matchesPresentation(of: $1) }
+            let sameRows = displayed.hiddenIDs == snapshot.hiddenIDs
+                && displayed.allRows.elementsEqual(snapshot.allRows) { $0.matchesPresentation(of: $1) }
             DispatchQueue.main.async {
                 self.reading = false
                 if version == self.generation { self.scheduleRefresh(at: deadline) }
                 let repeatRead = self.readAgain
                 self.readAgain = false
-                if version == self.generation && (changed || self.publishedGeneration != version || self.waiters != waiters || self.hiddenOlderCount != hiddenOlder) {
-                    let redraw = self.publishedGeneration < 0 || !sameRows || self.waiters != waiters || self.undoIDs != Set(undo.keys) || self.hiddenOlderCount != hiddenOlder
+                if version == self.generation && (changed || self.publishedGeneration != version || self.waiters != waiters || self.snapshot.hiddenIDs != snapshot.hiddenIDs) {
+                    let redraw = self.publishedGeneration < 0 || !sameRows || self.waiters != waiters || self.undoIDs != Set(undo.keys)
                     self.publishedGeneration = version
                     self.waiters = waiters
                     self.undoRows = undo
-                    self.hiddenOlderCount = hiddenOlder
                     self.snapshot = snapshot
                     if redraw { self.onChange?(false) }
                 }
@@ -2282,7 +2280,7 @@ final class AppStore {
         } else if ids.count == 1, let id = ids.first, let row = snapshot.byID[id] {
             expected = [id: row]
         } else {
-            expected = Dictionary(allRows.lazy.filter { ids.contains($0.id) }
+            expected = Dictionary(snapshot.loaded.lazy.filter { ids.contains($0.id) }
                 .map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         }
         guard expected.count == ids.count,
@@ -2307,12 +2305,14 @@ final class AppStore {
             if (try? edit.apply(to: &c)) == true {
                 let next = ClipRow(c, canonicalCWD: cur.canonicalCWD, previous: cur)
                 changed[cur.id] = next
-                nextSnapshot = snapshot.updatingCopiedRow(next, from: cur) ?? ClipSnapshot(allRows.map { $0.id == cur.id ? next : $0 })
+                nextSnapshot = snapshot.updatingCopiedRow(next, from: cur)
+                    ?? ClipSnapshot(snapshot.loaded.map { $0.id == cur.id ? next : $0 },
+                                    hiddenIDs: snapshot.hiddenIDs.subtracting([cur.id]))
             } else {
                 nextSnapshot = snapshot
             }
         } else {
-            let projected = allRows.map { row -> ClipRow in
+            let projected = snapshot.loaded.map { row -> ClipRow in
                 guard let original = expected[row.id], original === row || original.matchesReview(row.record) else { return row }
                 var c = row.record
                 guard (try? edit.apply(to: &c)) == true else { return row }
@@ -2320,7 +2320,7 @@ final class AppStore {
                 changed[row.id] = next
                 return next
             }
-            nextSnapshot = ClipSnapshot(projected)
+            nextSnapshot = ClipSnapshot(projected, hiddenIDs: snapshot.hiddenIDs.subtracting(changed.keys))
         }
         generation &+= 1
         let archived = changed
@@ -2574,26 +2574,21 @@ final class PickerModel: ObservableObject {
     private(set) var openSpaceByScope: [String: (id: String, name: String)] = [:]
     private(set) var renderNow: Double = Date().timeIntervalSince1970
     private var rows: [ClipRow] = []
+    /// Clips outside the active window: found by exact ID, never listed.
+    private var hiddenRows: [ClipRow] = []
     private var groups = GroupIndex([])
     private(set) var pendingByProject: [String: Int] = [:]
     private(set) var pendingTotal = 0
 
     var selectedRow: ClipRow? { items.indices.contains(selection) ? items[selection] : nil }
-    var previewRow: ClipRow? { rows.first { $0.id == previewID } }
+    var previewRow: ClipRow? {
+        previewID.flatMap { id in rows.first { $0.id == id } ?? hiddenRows.first { $0.id == id } }
+    }
 
     func waiter(for id: Int) -> WaiterInfo? { waiters[id] }
 
     func herdrTarget(for row: ClipRow) -> HerdrTarget {
         herdrState.resolve(for: row)
-    }
-
-    func canJumpRow(_ row: ClipRow) -> Bool {
-        if herdrState.available {
-            let target = herdrState.resolve(for: row)
-            if target.canSwitchHerdr { return true }
-            if case .terminalAndSpaceClosed = target { return false }
-        }
-        return row.canJump
     }
 
     func isDifferentDirectory(_ row: ClipRow) -> Bool {
@@ -2623,6 +2618,7 @@ final class PickerModel: ObservableObject {
 
     /// Newest first, with actively waited-on clips pinned to the top.
     func load(_ newest: [ClipRow], waiters activeWaiters: [Int: WaiterInfo] = [:],
+              hidden: [ClipRow] = [],
               groups precomputedGroups: GroupIndex? = nil,
               pendingByProject precomputedPending: [String: Int]? = nil,
               pendingTotal precomputedTotal: Int? = nil) {
@@ -2632,6 +2628,7 @@ final class PickerModel: ObservableObject {
             let selectedID = selectedRow?.id
             let oldSelection = selection
             waiters = activeWaiters
+            hiddenRows = hidden
             if activeWaiters.isEmpty {
                 rows = newest
             } else {
@@ -2644,7 +2641,7 @@ final class PickerModel: ObservableObject {
                 pendingByProject = precomputedPending
                 pendingTotal = precomputedTotal
             } else {
-                groups = GroupIndex(rows.filter { !$0.archived })
+                groups = GroupIndex((rows + hiddenRows).filter { !$0.archived })
                 pendingByProject = [:]
                 for r in rows where r.pending && groups.blocker(for: r) == nil {
                     pendingByProject[r.project, default: 0] += 1
@@ -2652,9 +2649,6 @@ final class PickerModel: ObservableObject {
                 pendingTotal = pendingByProject.values.reduce(0, +)
             }
             rebuildScopes()
-            if let currentScope = scope, !scopes.contains(currentScope) {
-                scope = nil
-            }
             refilter()
             // Keep the command selected while a new clip is inserted above it.
             selection = selectedID.flatMap { id in items.firstIndex { $0.id == id } }
@@ -2667,6 +2661,12 @@ final class PickerModel: ObservableObject {
         var names: [String] = home.map { [$0] } ?? []
         var seen = Set(names)
         for r in rows where seen.insert(r.project).inserted { names.append(r.project) }
+        // Stay on the current tab after its last clip leaves. Moving to another project here
+        // would aim the next shortcut at a command the user never selected.
+        if let current = scope, seen.insert(current).inserted {
+            let position = max(scopes.firstIndex(of: current) ?? names.count, home == nil ? 0 : 1)
+            names.insert(current, at: min(position, names.count))
+        }
         scopes = names.map { Optional($0) } + [nil]
         rebuildOpenSpaces()
     }
@@ -2690,27 +2690,32 @@ final class PickerModel: ObservableObject {
         selection = 0
     }
 
+    /// IDs name one command, so they also find clips outside the active window.
+    private func exact(_ match: (ClipRow) -> Bool) -> [ClipRow] {
+        rows.filter(match) + hiddenRows.filter(match)
+    }
+
     private func refilter() {
         let q = query.trimmingCharacters(in: .whitespaces)
         // Typing 34, #34, 2612-34, 2026-11#34, or @2055 jumps straight to matching clip(s), in any project.
         if q.hasPrefix("@"), let cid = Int(q.dropFirst()) {
-            let hits = rows.filter { $0.id == cid }
+            let hits = exact { $0.id == cid }
             if !hits.isEmpty { setItems(hits); return }
         }
         if let sep = q.firstIndex(where: { $0 == "#" || $0 == "/" }), sep != q.startIndex,
            let period = parsePeriodPrefix(String(q[..<sep])),
            let num = Int(String(q[q.index(after: sep)...])) {
-            let hits = rows.filter { $0.displayID == num && $0.period == period }
+            let hits = exact { $0.displayID == num && $0.period == period }
             if !hits.isEmpty { setItems(hits); return }
         }
         if let dash = q.lastIndex(of: "-"), dash != q.startIndex,
            let period = parsePeriodPrefix(String(q[..<dash])),
            let num = Int(String(q[q.index(after: dash)...])), num > 0 {
-            let hits = rows.filter { $0.displayID == num && $0.period == period }
+            let hits = exact { $0.displayID == num && $0.period == period }
             if !hits.isEmpty { setItems(hits); return }
         }
         if let num = Int(q.hasPrefix("#") ? String(q.dropFirst()) : q) {
-            let byDisplay = rows.filter { $0.displayID == num }
+            let byDisplay = exact { $0.displayID == num }
             if !byDisplay.isEmpty {
                 setItems(byDisplay.sorted { a, b in
                     if a.archived != b.archived { return !a.archived }
@@ -2718,7 +2723,7 @@ final class PickerModel: ObservableObject {
                 })
                 return
             }
-            let byCanonical = rows.filter { $0.id == num }
+            let byCanonical = exact { $0.id == num }
             if !byCanonical.isEmpty {
                 setItems(byCanonical)
                 return
@@ -3270,8 +3275,7 @@ final class PickerController: NSObject, NSWindowDelegate {
 
     func toggleOlder() {
         guard store.activeWindowDays > 0 else { return }
-        model.showOlder.toggle()
-        store.showOlder(model.showOlder)
+        store.showOlder(!store.includedOlder)
         reload()
     }
 
@@ -3279,9 +3283,10 @@ final class PickerController: NSObject, NSWindowDelegate {
         let rows = model.showArchived ? store.allRows : store.rows
         let snap = store.snapshot
         model.batch {
+            model.showOlder = store.includedOlder
             model.activeWindowDays = store.activeWindowDays
             model.hiddenOlderCount = store.hiddenOlderCount
-            model.load(rows.reversed(), waiters: store.waiters,
+            model.load(rows.reversed(), waiters: store.waiters, hidden: snap.hidden.reversed(),
                        groups: snap.groups,
                        pendingByProject: snap.pendingByProject,
                        pendingTotal: snap.pendingTotal)
@@ -3289,7 +3294,8 @@ final class PickerController: NSObject, NSWindowDelegate {
         }
     }
 
-    func show(project: String?, activeDirectory: String?, previewID: Int? = nil, herdrState: HerdrDesktopState? = nil) {
+    /// Resets the model for a fresh opening, before the window appears.
+    func prepare(project: String?, activeDirectory: String?, previewID: Int? = nil, herdrState: HerdrDesktopState? = nil) {
         store.showArchived(false)
         store.showOlder(false)
         let rows = store.rows
@@ -3303,15 +3309,21 @@ final class PickerController: NSObject, NSWindowDelegate {
             model.activeWindowDays = store.activeWindowDays
             model.hiddenOlderCount = store.hiddenOlderCount
             if let herdrState { model.herdrState = herdrState }
-            model.load(rows.reversed(), waiters: store.waiters,
+            model.scope = previewID == nil ? project : nil
+            model.load(rows.reversed(), waiters: store.waiters, hidden: snap.hidden.reversed(),
                        groups: snap.groups,
                        pendingByProject: snap.pendingByProject,
                        pendingTotal: snap.pendingTotal)
             model.canUndoArchive = !store.undoIDs.isEmpty
-            model.scope = previewID == nil ? project : nil
+            // Always open on the newest clip, not the one selected last time.
+            model.selection = 0
             model.previewID = previewID
             model.focusNonce &+= 1
         }
+    }
+
+    func show(project: String?, activeDirectory: String?, previewID: Int? = nil, herdrState: HerdrDesktopState? = nil) {
+        prepare(project: project, activeDirectory: activeDirectory, previewID: previewID, herdrState: herdrState)
         let onAnyScreen = NSScreen.screens.contains { $0.visibleFrame.intersects(window.frame) }
         if !hasPositioned || !onAnyScreen {
             let size = NSSize(width: 660, height: 500)
@@ -3333,10 +3345,8 @@ final class PickerController: NSObject, NSWindowDelegate {
             model.showArchived = false
             store.showArchived(false)
         }
-        if model.showOlder {
-            model.showOlder = false
-            store.showOlder(false)
-        }
+        model.showOlder = false
+        store.showOlder(false)
         let wasActive = NSApp.isActive
         window.orderOut(nil)
         if wasActive { onDismissedWhileActive?() }
@@ -3931,7 +3941,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var toastIndex = 0
     var activeWaiters: [Int: WaiterInfo] = [:]
     var watcher: StoreWatcher?
-    var readyClipIDs: Set<Int> = []
+    private var arrivals = ToastArrivals()
     /// Most recently active non-Agent-Clip application, so dismissing or clicking a toast returns focus cleanly.
     var lastExternalApp: NSRunningApplication?
     /// Project and directory of the front terminal tab, resolved when the menu opens or a terminal activates.
@@ -3953,10 +3963,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let clamped = max(0, newValue)
             UserDefaults.standard.set(clamped, forKey: "activeWindowDays")
             store.setActiveWindowDays(clamped)
-            if pickerLoaded, picker.isVisible {
-                picker.model.activeWindowDays = clamped
-                if clamped == 0 { picker.model.showOlder = false }
-            }
+            if clamped == 0 { store.showOlder(false) }
+            if pickerLoaded, picker.isVisible { picker.reload() }
         }
     }
     var toastsEnabled: Bool {
@@ -4005,6 +4013,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         jumpToOrigin(
             row,
+            guessSpace: explicit,
             onState: { [weak self] state in
                 self?.herdrMonitor.publish(state)
             },
@@ -4051,7 +4060,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let herdrState = source == .herdr ? HerdrDesktopState.load(includeStatus: true) : nil
             let rawDir: String?
             if let herdrState {
-                rawDir = herdrState.focusedDirectory ?? herdrFocusedDirectory()
+                rawDir = herdrFocusedDirectory(herdrState)
             } else {
                 rawDir = directory(from: source)
             }
@@ -4105,7 +4114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let id = row.id
             guard self.store.perform(.status(state), ids: [id], reviewed: row) else { return }
             if self.toastQueue.isEmpty {
-                let display = self.store.rows.first { $0.id == id }?.displayLabel() ?? "#\(id)"
+                let display = self.store.row(for: id)?.displayLabel() ?? "#\(id)"
                 let label = state == "succeeded" ? "Marked \(display) done" : "Marked \(display) failed"
                 self.toast.show(.info, title: label, cmd: "")
             } else {
@@ -4146,7 +4155,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         store.onChange = { [weak self] confirmingCopy in
             guard let self else { return }
             if initial {
-                self.readyClipIDs = self.store.snapshot.ready
+                _ = self.arrivals.update(self.store.snapshot)
                 initial = false
             }
             self.storeChanged(confirmingCopy: confirmingCopy)
@@ -4200,8 +4209,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             picker.reload()
         }
         // Archived clips drop out of `rows`, so a missing clip counts as handled too.
-        let newlyReady = pending.subtracting(readyClipIDs)
-        readyClipIDs = pending
+        let newlyReady = arrivals.update(store.snapshot)
+        // The cached Herdr state predates these clips; look up their terminals.
+        if pickerLoaded, picker.isVisible,
+           newlyReady.contains(where: { store.row(for: $0)?.canFocusHerdr == true }) {
+            herdrMonitor.refreshAsync()
+        }
         let before = toastQueue
         toastQueue.removeAll { !pending.contains($0) }
         if toastsEnabled {
@@ -4279,10 +4292,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                    footer: next, row: row, waiterLabel: waiterLabel, extendedHold: extended) { [weak self] in
             if let row { self?.toastCopy(row) }
         }
-        // All app copies return to Herdr (live terminal or open space fallback).
-        // Ordinary terminal tabs keep toast-only behavior so picker copies stay in place.
-        let herdrCanSwitch = row.map { herdrMonitor.current.resolve(for: $0).canSwitchHerdr } ?? false
-        if jumpEnabled, let row, row.canFocusHerdr || herdrCanSwitch || (fromToast && row.canJump) {
+        // All copies of clips queued from Herdr return there. Ordinary terminal tabs keep
+        // the toast-only behavior so copying from the picker can stay in place.
+        if jumpEnabled, let row, row.canFocusHerdr || (fromToast && row.canJump) {
             performJump(row, explicit: false)
         } else if fromToast && (!pickerLoaded || !picker.isKey) {
             yieldFocusToPreviousApp()

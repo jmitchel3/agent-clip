@@ -444,14 +444,15 @@ check(peerChecked.wait(timeout: .now() + 4) == .success, "Timed out checking Her
 let sidebarRecords = """
 {"id":1,"project":"alpha","group":"g","cmd":"first"}
 {"id":2,"project":"alpha","group":"g","cmd":"blocked"}
-{"id":3,"project":"beta","cmd":"independent"}
+{"id":3,"project":"beta","cmd":"independent","ts":1}
 {"id":4,"project":"alpha","archived":true}
 {"id":5,"project":"empty","cmd":"archive me"}
 """
 try sidebarRecords.write(to: storeURL, atomically: true, encoding: .utf8)
 let sidebarStore = AppStore { _, _ in fatalError("Unexpected copy") }
-sidebarStore.refresh()
-pump("sidebar fixture") { sidebarStore.rows.count == 4 }
+// Clip 3 is outside the active window, but the sidebar must still count it, as the CLI does.
+sidebarStore.setActiveWindowDays(7)
+pump("sidebar fixture") { sidebarStore.rows.count == 3 && sidebarStore.hiddenOlderCount == 1 }
 check(sidebarStore.perform(.archive, ids: [5]), "Sidebar archive rejected")
 sidebarStore.queue.sync {}
 check(sidebarStore.snapshot.ready == [1, 3], "Incorrect ready set before sidebar publication")
@@ -500,6 +501,84 @@ try? FileManager.default.removeItem(at: windowWaiter)
 windowStore.queue.sync {}
 print("7-day active recency window, waiter pinning, older toggle and fast copy snapshot passed")
 
+// Hiding old clips must not change group order, ID lookup or what counts as news.
+let oldTS = nowTS - 9 * 86_400
+func writeOrder(_ lines: [String]) throws {
+    try (lines.joined(separator: "\n") + "\n").write(to: storeURL, atomically: true, encoding: .utf8)
+}
+let orderLines = [
+    "{\"id\":2055,\"display_id\":55,\"project\":\"p\",\"cmd\":\"echo wanted\",\"ts\":\(oldTS)}",
+    "{\"id\":2100,\"project\":\"p\",\"cwd\":\"/tmp/p\",\"group\":\"ship\",\"cmd\":\"echo step1\",\"ts\":\(oldTS)}",
+    "{\"id\":2101,\"project\":\"p\",\"cwd\":\"/tmp/p\",\"group\":\"ship\",\"cmd\":\"echo step2\",\"ts\":\(recentTS)}",
+    "{\"id\":2200,\"project\":\"solo\",\"cmd\":\"echo solo\",\"ts\":\(recentTS)}",
+    "{\"id\":2201,\"project\":\"other\",\"cmd\":\"curl localhost:2055\",\"ts\":\(recentTS)}",
+]
+try writeOrder(orderLines)
+let orderStore = AppStore { _, _ in fatalError("A blocked group step reached the clipboard") }
+orderStore.setActiveWindowDays(7)
+pump("order fixture") { orderStore.hiddenOlderCount == 1 }
+check(orderStore.rows.map(\.id) == [2100, 2101, 2200, 2201], "An old step that blocks a recent one must stay visible")
+check(orderStore.snapshot.ready == [2055, 2100, 2200, 2201], "Hiding old clips changed readiness: \(orderStore.snapshot.ready)")
+check(orderStore.copy(2101) == nil, "Step 2 was copied before step 1")
+check(orderStore.snapshot.pendingByProject["p"] == 1, "Hidden clips must not count in the picker tabs")
+
+var arrivals = ToastArrivals()
+check(arrivals.update(orderStore.snapshot).count == 4, "Initial arrivals")
+let orderPicker = PickerModel()
+func loadOrder(without id: Int? = nil) {
+    orderPicker.load(orderStore.rows.filter { $0.id != id }.reversed(), hidden: orderStore.snapshot.hidden.reversed())
+}
+loadOrder()
+for query in ["2055", "@2055", "#55", "55"] {
+    orderPicker.query = query
+    check(orderPicker.items.map(\.id) == [2055], "\(query) found \(orderPicker.items.map(\.id))")
+}
+orderPicker.previewID = 2055
+check(orderPicker.previewRow?.id == 2055, "A clip outside the window has no preview")
+orderPicker.previewID = nil
+orderPicker.query = "wanted"
+check(orderPicker.items.isEmpty, "Text search must respect the active window")
+orderPicker.query = ""
+orderPicker.scope = "solo"
+let tabsBefore = orderPicker.scopes
+loadOrder(without: 2200)
+check(orderPicker.scope == "solo" && orderPicker.selectedRow == nil && orderPicker.scopes == tabsBefore,
+      "Emptying a tab selected a command in another project")
+orderPicker.scope = "other"
+loadOrder(without: 2200)
+check(!orderPicker.scopes.contains("solo"), "An empty tab stayed after leaving it")
+
+orderStore.showOlder(true)
+pump("older order rows") { orderStore.rows.count == 5 }
+check(arrivals.update(orderStore.snapshot).isEmpty, "Showing older clips announced them as new")
+orderStore.showOlder(false)
+pump("older order rows hidden again") { orderStore.rows.count == 4 }
+check(arrivals.update(orderStore.snapshot).isEmpty, "Hiding older clips announced clips")
+var requeued = orderLines
+requeued[0] = requeued[0].replacingOccurrences(of: "\"ts\"", with: "\"updated_at\":\(nowTS),\"ts\"")
+try writeOrder(requeued)
+orderStore.refresh()
+pump("re-queued old clip") { orderStore.hiddenOlderCount == 0 }
+check(orderStore.rows.contains { $0.id == 2055 } && arrivals.update(orderStore.snapshot) == [2055],
+      "A re-queued old clip was not announced")
+
+// A clip crosses the window without any file write, even while the file cannot be read.
+try writeOrder(["{\"id\":2300,\"cmd\":\"echo aging\",\"ts\":\(Date().timeIntervalSince1970 - 7 * 86_400 + 1.5)}"])
+let agingStore = AppStore { _, _ in true }
+var readErrors = 0
+agingStore.setActiveWindowDays(7)
+pump("aging row") { agingStore.rows.count == 1 }
+onStoreError = { _ in DispatchQueue.main.async { readErrors += 1 } }
+check(chmod(storeURL.path, 0) == 0, "Unreadable store setup")
+try FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: storeURL.path)
+pump("aging without a file write") { agingStore.rows.isEmpty && agingStore.hiddenOlderCount == 1 }
+let settle = Date().addingTimeInterval(0.3)
+while Date() < settle { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+check(readErrors < 5, "An unreadable store caused a refresh loop: \(readErrors) errors")
+check(chmod(storeURL.path, 0o600) == 0, "Readable store setup")
+onStoreError = { _ in }
+print("Group order, ID lookup, tabs, arrivals and aging passed with old clips hidden")
+
 // Herdr Desktop App state resolution: focused directory, live terminal, closed-terminal space fallback, and closed space.
 let herdrEnvReady = ProcessInfo.processInfo.environment["AGENT_CLIP_HERDR_APP_BIN"] != nil
 if herdrEnvReady {
@@ -537,9 +616,27 @@ if herdrEnvReady {
         check(state.resolve(for: legacyOpen) == .spaceOpen(spaceID: "sp_beta", spaceName: "beta"),
               "Non-Herdr clip with open Herdr space did not resolve spaceOpen")
         check(state.openSpace(forProject: "beta")?.id == "sp_beta", "openSpace(forProject:) failed")
+
+        // A clip's own terminal comes first. An open space is only a fallback for it.
+        for own: Clip in [["tty": "/dev/ttys001"], ["herdr_pane": "w1:p4"], ["agent": "codex", "session_id": "unmatched"]] {
+            let record = own.merging(["id": 8, "project": "beta", "cwd": expectedBeta]) { a, _ in a }
+            check(state.resolve(for: ClipRow(record)) == .none, "Guessed a space over the clip's own terminal: \(own)")
+            check(state.openSpace(for: ClipRow(record))?.id == "sp_beta", "Lost the open-space fallback: \(own)")
+        }
+        // Folders above or below an open space hold other projects.
+        for cwd in [(expectedBeta as NSString).deletingLastPathComponent, expectedBeta + "/nested"] {
+            let other = ClipRow(["id": 9, "project": "unrelated", "cwd": cwd, "hc_terminal": "t_gone3"])
+            check(state.resolve(for: other) == .terminalAndSpaceClosed(spaceName: nil), "Shared folder matched a space: \(cwd)")
+        }
+        let newer = ClipRow(["id": 10, "project": "gamma", "cwd": expectedGamma, "hc_terminal": "t_new",
+                             "ts": state.loadedAt + 5])
+        check(state.resolve(for: newer) == .none, "A clip newer than the listing was reported closed")
+        let hangStart = Date()
+        let hung = runHerdrApp(["hang"])
+        check(!hung.ok && Date().timeIntervalSince(hangStart) < 10, "A stuck herdr-app blocked its caller")
         herdrChecked.signal()
     }
-    check(herdrChecked.wait(timeout: .now() + 4) == .success, "Timed out checking HerdrDesktopState")
+    check(herdrChecked.wait(timeout: .now() + 20) == .success, "Timed out checking HerdrDesktopState")
     print("HerdrDesktopState focused dir, live terminal, closed-terminal space fallback and closed-space checks passed")
 }
 print("Swift model and store regression checks passed")
@@ -613,11 +710,13 @@ def main():
         fake_herdr_app = root / "fake-herdr-app"
         fake_herdr_app.write_text(
             f"#!/bin/sh\nif [ \"$1\" = \"ls\" ]; then cat \"{ls_path}\"; exit 0; fi\n"
+            f"if [ \"$1\" = \"hang\" ]; then exec sleep 30; fi\n"
             f"if [ \"$1\" = \"status\" ]; then cat \"{st_path}\"; exit 0; fi\n"
             f"echo '{{\"ok\":true}}'\n"
         )
         fake_herdr_app.chmod(0o755)
         env["AGENT_CLIP_HERDR_APP_BIN"] = str(fake_herdr_app)
+        env["AGENT_CLIP_HERDR_APP_TIMEOUT"] = "2"
         env["AGENT_CLIP_TEST_BETA_DIR"] = str(beta_dir)
         env["AGENT_CLIP_TEST_GAMMA_DIR"] = str(gamma_dir)
         # Compile before starting the timed event-loop checks. The interpreter can

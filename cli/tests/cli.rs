@@ -423,6 +423,7 @@ fn herdr_app_switches_space_tab_pane_and_falls_back_when_terminal_closed() {
     clips.push(json!({"id": 5, "display_id": 5, "project": "beta", "cwd": gamma_dir, "cmd": "echo core-sp", "hc_terminal": "t_finished"}).to_string());
     clips.push(json!({"id": 6, "display_id": 6, "project": "beta", "cwd": beta_dir, "cmd": "echo cwd-sp", "hc_terminal": "t_pruned"}).to_string());
     clips.push(json!({"id": 7, "display_id": 7, "project": "gamma", "cwd": gamma_dir, "cmd": "echo closed-all", "hc_terminal": "t_pruned2", "hc_space": "sp_closed"}).to_string());
+    clips.push(json!({"id": 8, "display_id": 8, "project": "repos", "cwd": s.0.join("repos"), "cmd": "echo parent", "hc_terminal": "t_pruned3"}).to_string());
     fs::write(s.0.join("clips.jsonl"), clips.join("\n") + "\n").unwrap();
 
     // 3. Already-active space/tab skips space.select & tab.select.
@@ -455,14 +456,22 @@ fn herdr_app_switches_space_tab_pane_and_falls_back_when_terminal_closed() {
         );
     }
 
-    // 8. Closed terminal AND closed space fails clearly without switching spaces.
-    fs::write(&log_file, "").unwrap();
-    let closed = s.run(&["focus", "@7"], "");
-    assert!(!closed.status.success());
-    assert!(
-        String::from_utf8_lossy(&closed.stderr).contains("closed"),
-        "{}",
-        String::from_utf8_lossy(&closed.stderr)
-    );
-    assert_eq!(fs::read_to_string(&log_file).unwrap(), "");
+    // 8. A closed terminal and space fail clearly. Neither may switch to an unrelated space,
+    // including one that only shares a parent folder.
+    for id in ["@7", "@8"] {
+        fs::write(&log_file, "").unwrap();
+        let closed = s.run(&["focus", id], "");
+        let stderr = String::from_utf8_lossy(&closed.stderr);
+        assert!(!closed.status.success(), "{id}");
+        assert!(stderr.contains("closed"), "{id}: {stderr}");
+        assert_eq!(fs::read_to_string(&log_file).unwrap(), "", "{id}");
+    }
+
+    // 9. A stuck herdr-app is stopped instead of blocking the caller.
+    fs::write(&app, "#!/bin/sh\nexec sleep 60\n").unwrap();
+    let started = std::time::Instant::now();
+    let stuck = s.run(&["focus", "@2"], "");
+    assert!(!stuck.status.success());
+    assert!(String::from_utf8_lossy(&stuck.stderr).contains("did not respond"));
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
 }

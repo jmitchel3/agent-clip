@@ -1684,7 +1684,11 @@ pub fn add_clip_record(opts: AddOptions) -> Result<AddedClip, String> {
         let deadline = opts
             .expires_at
             .filter(|&t| dup.expires_at.is_none_or(|old| old <= 0.0 || t < old));
-        if upgrade || deadline.is_some() {
+        // The app hides clips with no recent activity, so asking again must bring one back.
+        // Skip fresh clips: repeats within a day don't need another write.
+        let last_active = store.value(i)["updated_at"].as_f64().unwrap_or(0.0).max(dup.ts());
+        let aged = ts - last_active > 86_400.0;
+        if upgrade || deadline.is_some() || aged {
             store.modify(i, |o| {
                 if upgrade {
                     o.insert("ephemeral".into(), json!(true));

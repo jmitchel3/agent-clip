@@ -332,6 +332,23 @@ fn relative_and_symlink_cwd_are_canonicalized_for_deduplication() {
 }
 
 #[test]
+fn queueing_an_old_clip_again_marks_it_active() {
+    let s = Sandbox::new("requeue-old");
+    s.out(&["add", "-p", "demo"], "echo same");
+    s.out(&["add", "-p", "demo"], "echo same");
+    assert!(s.clips()[0]["updated_at"].is_null(), "a fresh repeat needs no write");
+    let mut old = s.clips()[0].clone();
+    let ts = old["ts"].as_f64().unwrap();
+    old["ts"] = (ts - 10.0 * 86_400.0).into();
+    fs::write(s.store.join("clips.jsonl"), format!("{old}\n")).unwrap();
+    assert!(s.out(&["add", "-p", "demo"], "echo same").contains("already queued"));
+    let clips = s.clips();
+    assert_eq!(clips.len(), 1);
+    assert_eq!(clips[0]["ts"], old["ts"]);
+    assert!(clips[0]["updated_at"].as_f64().unwrap() >= ts);
+}
+
+#[test]
 fn wait_observes_completion_without_blocking_writers() {
     let s = Sandbox::new("wait");
     s.out(&["add"], "echo wait");
