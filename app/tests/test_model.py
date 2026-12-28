@@ -458,6 +458,90 @@ check(sidebarStore.snapshot.ready == [1, 3], "Incorrect ready set before sidebar
 let ack = ProcessInfo.processInfo.environment["AGENT_CLIP_TEST_ACK"]!
 pump("two workspace reports from the fake Herdr peer") { FileManager.default.fileExists(atPath: ack) }
 print("Unix socket peer verified pane.list, grouped readiness, per-space project deduplication, null token and metadata sequence")
+
+// 7-day active recency window hides stale projects/clips while preserving recent, updated, undated, and waited-on clips.
+let nowTS = Date().timeIntervalSince1970
+let recentTS = nowTS - 3600
+let staleTS = nowTS - 20 * 86_400
+let windowWaiter = waitersDir.appendingPathComponent("904.\(ProcessInfo.processInfo.processIdentifier).json")
+try FileManager.default.createDirectory(at: waitersDir, withIntermediateDirectories: true)
+try "{\"id\":904,\"pid\":\(ProcessInfo.processInfo.processIdentifier),\"agent\":\"claude\",\"deadline_at\":\(nowTS + 60)}"
+    .write(to: windowWaiter, atomically: true, encoding: .utf8)
+let windowRecords = """
+{"id":901,"project":"recent-app","cmd":"echo recent","ts":\(recentTS)}
+{"id":902,"project":"touched-app","cmd":"echo touched","ts":\(staleTS),"updated_at":\(recentTS)}
+{"id":903,"project":"old-app","cmd":"echo old","ts":\(staleTS)}
+{"id":904,"project":"waited-app","cmd":"echo waited","ts":\(staleTS)}
+{"id":905,"project":"legacy-app","cmd":"echo legacy"}
+"""
+try windowRecords.write(to: storeURL, atomically: true, encoding: .utf8)
+let windowStore = AppStore { _, _ in true }
+windowStore.setActiveWindowDays(7)
+pump("7-day window initial load") { windowStore.rows.count == 4 && windowStore.hiddenOlderCount == 1 }
+check(Set(windowStore.rows.map(\.id)) == [901, 902, 904, 905], "7-day window filtered wrong rows: \(windowStore.rows.map(\.id))")
+let windowPicker = PickerModel()
+windowPicker.load(windowStore.rows.reversed(), waiters: windowStore.waiters,
+                  groups: windowStore.snapshot.groups,
+                  pendingByProject: windowStore.snapshot.pendingByProject,
+                  pendingTotal: windowStore.snapshot.pendingTotal)
+check(!windowPicker.scopes.contains("old-app"), "Stale project appeared in 7-day picker scopes")
+check(windowPicker.scopes.contains("recent-app") && windowPicker.scopes.contains("touched-app") && windowPicker.scopes.contains("waited-app"),
+      "Active project missing from 7-day picker scopes")
+// Fast copy snapshot path keeps pending counts accurate without full GroupIndex rebuild.
+let beforePending = windowStore.snapshot.pendingTotal
+check(windowStore.copy(901) == "echo recent", "Copy failed in windowStore")
+check(windowStore.snapshot.pendingTotal == beforePending - 1 && windowStore.snapshot.pendingByProject["recent-app"] == nil,
+      "Fast copy snapshot update miscalculated pending counts")
+windowStore.showOlder(true)
+pump("showOlder reveals stale rows") { windowStore.rows.count == 5 && windowStore.hiddenOlderCount == 0 }
+windowPicker.load(windowStore.rows.reversed(), waiters: windowStore.waiters)
+check(windowPicker.scopes.contains("old-app"), "Stale project missing after showOlder(true)")
+try? FileManager.default.removeItem(at: windowWaiter)
+windowStore.queue.sync {}
+print("7-day active recency window, waiter pinning, older toggle and fast copy snapshot passed")
+
+// Herdr Desktop App state resolution: focused directory, live terminal, closed-terminal space fallback, and closed space.
+let herdrEnvReady = ProcessInfo.processInfo.environment["AGENT_CLIP_HERDR_APP_BIN"] != nil
+if herdrEnvReady {
+    let herdrChecked = DispatchSemaphore(value: 0)
+    DispatchQueue.global().async {
+        let state = HerdrDesktopState.load(includeStatus: true)
+        check(state.available, "HerdrDesktopState failed to load from fake herdr-app")
+        let expectedBeta = realPath(ProcessInfo.processInfo.environment["AGENT_CLIP_TEST_BETA_DIR"]!)
+        let expectedGamma = realPath(ProcessInfo.processInfo.environment["AGENT_CLIP_TEST_GAMMA_DIR"]!)
+        check(state.focusedDirectory.map(realPath) == expectedBeta,
+              "herdrFocusedDirectory returned wrong dir: \(state.focusedDirectory ?? "nil")")
+        check(herdrFocusedDirectory().map(realPath) == expectedBeta, "herdrFocusedDirectory helper mismatch")
+        let liveRow = ClipRow(["id": 1, "project": "beta", "cwd": expectedBeta, "hc_terminal": "t3", "hc_space": "sp_beta"])
+        if case let .liveTerminal(spID, spName, tabID, tabName, paneID, termID, isSub, _, _) = state.resolve(for: liveRow) {
+            check(spID == "sp_beta" && spName == "beta" && tabID == "tb_b2" && tabName == "2" && paneID == "p3" && termID == "t3" && !isSub,
+                  "Live terminal resolution mismatch")
+        } else { fatalError("Expected liveTerminal for t3") }
+        let subRow = ClipRow(["id": 2, "project": "beta", "cwd": expectedBeta, "hc_terminal": "t3s"])
+        if case let .liveTerminal(spID, _, _, _, _, termID, isSub, _, _) = state.resolve(for: subRow) {
+            check(spID == "sp_beta" && termID == "t3s" && isSub, "Sub-agent resolution mismatch")
+        } else { fatalError("Expected liveTerminal sub-agent for t3s") }
+        let closedSaved = ClipRow(["id": 3, "project": "beta", "cwd": expectedGamma, "hc_terminal": "t_gone", "hc_space": "sp_beta"])
+        check(state.resolve(for: closedSaved) == .terminalClosedSpaceOpen(spaceID: "sp_beta", spaceName: "beta"),
+              "Closed terminal with saved hc_space did not fall back to open space")
+        let closedCore = ClipRow(["id": 4, "project": "beta", "cwd": expectedGamma, "hc_terminal": "t_finished"])
+        check(state.resolve(for: closedCore) == .terminalClosedSpaceOpen(spaceID: "sp_beta", spaceName: "beta"),
+              "Closed terminal in terminals.json did not fall back to open space")
+        let closedCWD = ClipRow(["id": 5, "project": "beta", "cwd": expectedBeta, "hc_terminal": "t_pruned"])
+        check(state.resolve(for: closedCWD) == .terminalClosedSpaceOpen(spaceID: "sp_beta", spaceName: "beta"),
+              "Pruned terminal did not match open space by live terminal cwd")
+        let closedBoth = ClipRow(["id": 6, "project": "gamma", "cwd": expectedGamma, "hc_terminal": "t_gone2", "hc_space": "sp_closed", "hc_space_name": "gamma"])
+        check(state.resolve(for: closedBoth) == .terminalAndSpaceClosed(spaceName: "gamma"),
+              "Closed terminal and closed space was not marked closed")
+        let legacyOpen = ClipRow(["id": 7, "project": "beta", "cwd": expectedBeta])
+        check(state.resolve(for: legacyOpen) == .spaceOpen(spaceID: "sp_beta", spaceName: "beta"),
+              "Non-Herdr clip with open Herdr space did not resolve spaceOpen")
+        check(state.openSpace(forProject: "beta")?.id == "sp_beta", "openSpace(forProject:) failed")
+        herdrChecked.signal()
+    }
+    check(herdrChecked.wait(timeout: .now() + 4) == .success, "Timed out checking HerdrDesktopState")
+    print("HerdrDesktopState focused dir, live terminal, closed-terminal space fallback and closed-space checks passed")
+}
 print("Swift model and store regression checks passed")
 '''
 
@@ -496,8 +580,46 @@ def main():
         harness = root / "main.swift"
         binary = root / "checks"
         harness.write_text(source + CHECKS)
-        env = dict(os.environ, AGENT_CLIP_DIR=str(root / "store"), XDG_CONFIG_HOME=str(root / "config"))
+        env = dict(os.environ, AGENT_CLIP_DIR=str(root / "store"), XDG_CONFIG_HOME=str(root / "config"),
+                   XDG_STATE_HOME=str(root / "state"), CODEX_HOME=str(root / "codex"))
         env["AGENT_CLIP_CASES"] = str(Path(__file__).resolve().parents[2] / "tests/lifecycle.json")
+        beta_dir = root / "herdr-repos" / "beta"
+        gamma_dir = root / "herdr-repos" / "gamma"
+        for d in (beta_dir, gamma_dir):
+            (d / ".git").mkdir(parents=True, exist_ok=True)
+            (d / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
+        core_path = root / "state" / "herdr-core" / "default" / "terminals.json"
+        core_path.parent.mkdir(parents=True, exist_ok=True)
+        core_path.write_text(json.dumps({
+            "terminals": {
+                "1": {"address": "t3", "state": "live", "cwd": str(beta_dir), "last_cwd": str(beta_dir),
+                      "labels": {"herdr.space": "sp_beta", "herdr.tab": "tb_b2", "where": "beta / 2"}},
+                "2": {"address": "t_finished", "state": "finished", "cwd": str(beta_dir), "last_cwd": str(beta_dir),
+                      "labels": {"herdr.space": "sp_beta", "herdr.tab": "tb_old", "where": "beta / 9"}},
+            }
+        }))
+        ls_path = root / "herdr-ls.json"
+        ls_path.write_text(json.dumps({
+            "spaces": [{
+                "id": "sp_beta", "name": "beta", "folder": "/stale/wrong", "machine": None, "active": True,
+                "tabs": [{
+                    "id": "tb_b2", "name": "2", "active": True,
+                    "terminals": [{"terminal": "t3", "pane": "p3", "app": "antigravity", "sub_agents": [{"terminal": "t3s"}]}]
+                }]
+            }]
+        }))
+        st_path = root / "herdr-status.json"
+        st_path.write_text(json.dumps({"space": "sp_beta", "tab": "tb_b2", "focused_pane": "p3", "agent": "t3"}))
+        fake_herdr_app = root / "fake-herdr-app"
+        fake_herdr_app.write_text(
+            f"#!/bin/sh\nif [ \"$1\" = \"ls\" ]; then cat \"{ls_path}\"; exit 0; fi\n"
+            f"if [ \"$1\" = \"status\" ]; then cat \"{st_path}\"; exit 0; fi\n"
+            f"echo '{{\"ok\":true}}'\n"
+        )
+        fake_herdr_app.chmod(0o755)
+        env["AGENT_CLIP_HERDR_APP_BIN"] = str(fake_herdr_app)
+        env["AGENT_CLIP_TEST_BETA_DIR"] = str(beta_dir)
+        env["AGENT_CLIP_TEST_GAMMA_DIR"] = str(gamma_dir)
         # Compile before starting the timed event-loop checks. The interpreter can
         # otherwise perform lazy compilation while an expiry or watcher is live.
         subprocess.run(

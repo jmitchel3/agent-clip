@@ -42,7 +42,8 @@ Inside the picker (each row shows its clip id, the `#12` agents tell you about):
 | `⌘1` to `⌘9` | copy that row |
 | `⌥↩` | archive (or restore when viewing archived clips) |
 | `⌘D` / `⌘⇧F` / `⌘R` | mark done / failed / requeue |
-| `⌘J` | jump to the agent's terminal |
+| `⌘J` | jump to the agent's terminal (or open Herdr space if the terminal closed) |
+| `⌘⇧O` | toggle clips older than the active window (default: last 7 days) |
 | `⌘⇧A` | toggle archived clips |
 | `space` / `⌘P` | open the full preview (`space` only when search is empty) |
 | `⌘Z` | undo the last archive when search is empty or preview is open |
@@ -74,7 +75,7 @@ The runner checks the reviewed revision, directory and group before starting and
 
 | Agent runs in | What the click does |
 | --- | --- |
-| Herdr app | Shows the agent's terminal (`herdr-app do agent.focus`) and brings Herdr forward. |
+| Herdr app | Switches directly to the clip's space, tab, and pane (`space.select` / `tab.select` / `pane.focus`, or `agent.focus` for sub-agents) and brings Herdr forward. If the originating terminal window was closed, badges indicate it and jumping switches to the still-open Herdr space instead (or reports that both terminal and space are closed without falling back to a recycled tty). |
 | herdr (terminal UI) | Focuses the space, tab and pane, then raises the terminal app showing herdr. |
 | Terminal.app, iTerm2 | Selects the tab running the agent (matched by tty) and raises its window. |
 | Ghostty | Ghostty doesn't expose ttys, so it focuses the terminal whose folder best matches the agent's. Two sessions in the same folder can pick the wrong one. |
@@ -83,7 +84,7 @@ When Codex runs commands through a background server, it can pass along only the
 
 Turn off automatic switching with **Jump to terminal on toast clicks and Herdr copies** in the right-click menu. Use `⌘J` in the picker or `agent-clip focus ID` in a shell for a manual jump. macOS may ask for permission to control a terminal app on the first jump.
 
-Right-click the menu bar icon for settings: project filter, toast on/off, bulk archive, open the log.
+Right-click the menu bar icon for settings: project filter, active recency window (default: last 7 days), toast on/off, bulk archive, open the log.
 
 ### In herdr
 

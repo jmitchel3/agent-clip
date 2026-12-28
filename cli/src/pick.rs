@@ -1168,7 +1168,7 @@ pub fn cmd_pick(args: &[String]) {
                     if let Some((review, _, label)) = sel {
                         let res = Store::try_load_for_canonical_id(&p, review.id).and_then(|st| {
                             let i = st.reviewed_index(review)?;
-                            herdr::focus_any(&st.value(i))
+                            herdr::focus_any_detailed(&st.value(i)).map(|o| o.summary())
                         });
                         status = Some((
                             res.map_or_else(|e| e, |which| format!("focused {label} ({which})")),

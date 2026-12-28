@@ -1046,7 +1046,7 @@ fn detect_session_id() -> Option<String> {
 }
 
 /// Where the queuing agent runs, so the app can bring that terminal forward: its herdr pane or
-/// Herdr app terminal, optional agent session ID, and the tty of the nearest ancestor that has one.
+/// Herdr app terminal/space, optional agent session ID, and the tty of the nearest ancestor that has one.
 fn origin(agent: &str) -> Map<String, Value> {
     let mut m = Map::new();
     let env = |k: &str| std::env::var(k).ok().filter(|v| !v.is_empty());
@@ -1057,7 +1057,8 @@ fn origin(agent: &str) -> Map<String, Value> {
         }
     }
     // Herdr's desktop app (herdr-core terminals).
-    if let Some(term) = env("HC_TERMINAL_ID") {
+    let mut hc_term = env("HC_TERMINAL_ID");
+    if let Some(term) = hc_term.clone() {
         m.insert("hc_terminal".into(), term.into());
     }
     if let Some(tty) = ancestor_tty() {
@@ -1066,10 +1067,24 @@ fn origin(agent: &str) -> Map<String, Value> {
     if let Some(session) = detect_session_id() {
         if agent == "codex" && m.is_empty() {
             if let Some(term) = herdr::codex_terminal(&session) {
-                m.insert("hc_terminal".into(), term.into());
+                m.insert("hc_terminal".into(), term.clone().into());
+                hc_term = Some(term);
             }
         }
         m.insert("session_id".into(), session.into());
+    }
+    if let Some(term) = hc_term.as_deref() {
+        if let Some(info) = herdr::terminal_origin(term) {
+            if let Some(space) = info.space_id {
+                m.insert("hc_space".into(), space.into());
+            }
+            if let Some(tab) = info.tab_id {
+                m.insert("hc_tab".into(), tab.into());
+            }
+            if let Some(name) = info.space_name {
+                m.insert("hc_space_name".into(), name.into());
+            }
+        }
     }
     m
 }
