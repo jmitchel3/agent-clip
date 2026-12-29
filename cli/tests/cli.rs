@@ -187,7 +187,11 @@ fn detached_codex_resolves_herdr_at_add_and_focus_without_guessing() {
     for path in [&core, &index, &app] {
         fs::create_dir_all(path.parent().unwrap()).unwrap();
     }
-    fs::write(&app, "#!/bin/sh\necho \"$@\" >> \"$HOME/focused\"\n").unwrap();
+    fs::write(
+        &app,
+        "#!/bin/sh\nif [ \"$1\" = \"ls\" ]; then exit 0; fi\necho \"$@\" >> \"$HOME/focused\"\n",
+    )
+    .unwrap();
     fs::set_permissions(&app, fs::Permissions::from_mode(0o700)).unwrap();
     let names = concat!(
         "{\"id\":\"thread\",\"thread_name\":\"Old title\"}\n",
@@ -260,4 +264,214 @@ fn detached_codex_resolves_herdr_at_add_and_focus_without_guessing() {
         fs::read_to_string(s.0.join("focused")).unwrap(),
         "do agent.focus --terminal t2\ndo agent.focus --terminal t2\ndo agent.focus --terminal t7\n"
     );
+}
+
+#[test]
+fn herdr_app_switches_space_tab_pane_and_falls_back_when_terminal_closed() {
+    use serde_json::{json, Value};
+
+    let s = Store::new("herdr-space-fallback");
+    let alpha_dir = s.0.join("repos/alpha");
+    let beta_dir = s.0.join("repos/beta");
+    let gamma_dir = s.0.join("repos/gamma");
+    for d in [&alpha_dir, &beta_dir, &gamma_dir] {
+        fs::create_dir_all(d.join(".git")).unwrap();
+        fs::write(d.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    }
+
+    let core = s.0.join("state/herdr-core/default/terminals.json");
+    let app = s.0.join(".local/bin/herdr-app");
+    let ls_file = s.0.join("herdr-ls.json");
+    let log_file = s.0.join("herdr-actions.log");
+    for path in [&core, &app] {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+    }
+    fs::write(
+        &ls_file,
+        json!({
+            "spaces": [
+                {
+                    "id": "sp_active",
+                    "name": "alpha",
+                    "folder": "/stale/wrong",
+                    "machine": null,
+                    "active": true,
+                    "tabs": [
+                        {
+                            "id": "tb_a1",
+                            "name": "1",
+                            "active": true,
+                            "terminals": [
+                                {"terminal": "t1", "pane": "p1", "app": "claude-code", "sub_agents": []}
+                            ]
+                        }
+                    ]
+                },
+                {
+                    "id": "sp_target",
+                    "name": "beta",
+                    "folder": "/also/stale",
+                    "machine": null,
+                    "active": false,
+                    "tabs": [
+                        {
+                            "id": "tb_b1",
+                            "name": "1",
+                            "active": true,
+                            "terminals": [
+                                {"terminal": "t2", "pane": "p2", "app": "codex", "sub_agents": []}
+                            ]
+                        },
+                        {
+                            "id": "tb_b2",
+                            "name": "2",
+                            "active": false,
+                            "terminals": [
+                                {"terminal": "t3", "pane": "p3", "app": "antigravity", "sub_agents": [{"terminal": "t3s"}]}
+                            ]
+                        }
+                    ]
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        &core,
+        json!({
+            "terminals": {
+                "1": {
+                    "address": "t1",
+                    "state": "live",
+                    "cwd": alpha_dir,
+                    "last_cwd": alpha_dir,
+                    "labels": {"herdr.space": "sp_active", "herdr.tab": "tb_a1", "where": "alpha / 1"}
+                },
+                "2": {
+                    "address": "t2",
+                    "state": "live",
+                    "cwd": beta_dir,
+                    "last_cwd": beta_dir,
+                    "labels": {"herdr.space": "sp_target", "herdr.tab": "tb_b1", "where": "beta / 1"}
+                },
+                "3": {
+                    "address": "t3",
+                    "state": "live",
+                    "cwd": beta_dir,
+                    "last_cwd": beta_dir,
+                    "labels": {"herdr.space": "sp_target", "herdr.tab": "tb_b2", "where": "beta / 2"}
+                },
+                "4": {
+                    "address": "t_finished",
+                    "state": "finished",
+                    "cwd": beta_dir,
+                    "last_cwd": beta_dir,
+                    "labels": {"herdr.space": "sp_target", "herdr.tab": "tb_old", "where": "beta / 3"}
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        &app,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"ls\" ]; then cat \"{}\"; exit 0; fi\necho \"$@\" >> \"{}\"\n",
+            ls_file.display(),
+            log_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&app, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // 1. `add` captures hc_space, hc_tab, and hc_space_name alongside hc_terminal.
+    let add_out = s
+        .command(&["add", "--cwd", &beta_dir.to_string_lossy(), "--", "echo", "live"])
+        .env("HC_TERMINAL_ID", "t3")
+        .output()
+        .unwrap();
+    assert!(add_out.status.success(), "{}", String::from_utf8_lossy(&add_out.stderr));
+    let added: Value = serde_json::from_str(s.lines().last().unwrap()).unwrap();
+    assert_eq!(added["hc_terminal"], "t3");
+    assert_eq!(added["hc_space"], "sp_target");
+    assert_eq!(added["hc_tab"], "tb_b2");
+    assert_eq!(added["hc_space_name"], "beta");
+
+    // 2. Live inactive space/tab switches space, then tab, then focuses pane.
+    let out: Value = serde_json::from_str(&s.out(&["focus", "1", "--json"], "")).unwrap();
+    assert_eq!(out["kind"], "herdr-app");
+    assert_eq!(out["space_id"], "sp_target");
+    assert_eq!(out["tab_name"], "2");
+    assert_eq!(out["terminal_closed"], false);
+    assert_eq!(
+        fs::read_to_string(&log_file).unwrap(),
+        "do space.select --id sp_target\ndo tab.select --id tb_b2\ndo pane.focus --pane p3\n"
+    );
+
+    // Append synthetic clips covering active terminal, sub-agent, and closed-terminal fallbacks.
+    let mut clips = s.lines();
+    clips.push(
+        json!({"id": 2, "display_id": 2, "project": "alpha", "cwd": alpha_dir, "cmd": "echo a", "hc_terminal": "t1"})
+            .to_string(),
+    );
+    clips.push(
+        json!({"id": 3, "display_id": 3, "project": "beta", "cwd": beta_dir, "cmd": "echo sub", "hc_terminal": "t3s"})
+            .to_string(),
+    );
+    clips.push(json!({"id": 4, "display_id": 4, "project": "beta", "cwd": gamma_dir, "cmd": "echo saved-sp", "hc_terminal": "t_gone", "hc_space": "sp_target"}).to_string());
+    clips.push(json!({"id": 5, "display_id": 5, "project": "beta", "cwd": gamma_dir, "cmd": "echo core-sp", "hc_terminal": "t_finished"}).to_string());
+    clips.push(json!({"id": 6, "display_id": 6, "project": "beta", "cwd": beta_dir, "cmd": "echo cwd-sp", "hc_terminal": "t_pruned"}).to_string());
+    clips.push(json!({"id": 7, "display_id": 7, "project": "gamma", "cwd": gamma_dir, "cmd": "echo closed-all", "hc_terminal": "t_pruned2", "hc_space": "sp_closed"}).to_string());
+    clips.push(json!({"id": 8, "display_id": 8, "project": "repos", "cwd": s.0.join("repos"), "cmd": "echo parent", "hc_terminal": "t_pruned3"}).to_string());
+    fs::write(s.0.join("clips.jsonl"), clips.join("\n") + "\n").unwrap();
+
+    // 3. Already-active space/tab skips space.select & tab.select.
+    fs::write(&log_file, "").unwrap();
+    let out: Value = serde_json::from_str(&s.out(&["focus", "@2", "--json"], "")).unwrap();
+    assert_eq!(out["kind"], "herdr-app");
+    assert_eq!(fs::read_to_string(&log_file).unwrap(), "do pane.focus --pane p1\n");
+
+    // 4. Sub-agent switches space/tab then uses agent.focus.
+    fs::write(&log_file, "").unwrap();
+    let out: Value = serde_json::from_str(&s.out(&["focus", "@3", "--json"], "")).unwrap();
+    assert_eq!(out["kind"], "herdr-app");
+    assert_eq!(
+        fs::read_to_string(&log_file).unwrap(),
+        "do space.select --id sp_target\ndo tab.select --id tb_b2\ndo agent.focus --terminal t3s\n"
+    );
+
+    // 5-7. Closed terminal falls back to open space via hc_space, finished terminals.json, and live terminal cwds.
+    for id in ["@4", "@5", "@6"] {
+        fs::write(&log_file, "").unwrap();
+        let out: Value = serde_json::from_str(&s.out(&["focus", id, "--json"], "")).unwrap();
+        assert_eq!(out["kind"], "herdr-app-space", "{id}");
+        assert_eq!(out["space_id"], "sp_target", "{id}");
+        assert_eq!(out["space_name"], "beta", "{id}");
+        assert_eq!(out["terminal_closed"], true, "{id}");
+        assert_eq!(
+            fs::read_to_string(&log_file).unwrap(),
+            "do space.select --id sp_target\n",
+            "{id}"
+        );
+    }
+
+    // 8. A closed terminal and space fail clearly. Neither may switch to an unrelated space,
+    // including one that only shares a parent folder.
+    for id in ["@7", "@8"] {
+        fs::write(&log_file, "").unwrap();
+        let closed = s.run(&["focus", id], "");
+        let stderr = String::from_utf8_lossy(&closed.stderr);
+        assert!(!closed.status.success(), "{id}");
+        assert!(stderr.contains("closed"), "{id}: {stderr}");
+        assert_eq!(fs::read_to_string(&log_file).unwrap(), "", "{id}");
+    }
+
+    // 9. A stuck herdr-app is stopped instead of blocking the caller.
+    fs::write(&app, "#!/bin/sh\nexec sleep 60\n").unwrap();
+    let started = std::time::Instant::now();
+    let stuck = s.run(&["focus", "@2"], "");
+    assert!(!stuck.status.success());
+    assert!(String::from_utf8_lossy(&stuck.stderr).contains("did not respond"));
+    assert!(started.elapsed() < std::time::Duration::from_secs(20));
 }

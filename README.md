@@ -42,7 +42,8 @@ Inside the picker (each row shows its clip id, the `#12` agents tell you about):
 | `⌘1` to `⌘9` | copy that row |
 | `⌥↩` | archive (or restore when viewing archived clips) |
 | `⌘D` / `⌘⇧F` / `⌘R` | mark done / failed / requeue |
-| `⌘J` | jump to the agent's terminal |
+| `⌘J` | jump to the agent's terminal (or open Herdr space if the terminal closed) |
+| `⌘⇧O` | toggle clips older than the active window (default: last 7 days) |
 | `⌘⇧A` | toggle archived clips |
 | `space` / `⌘P` | open the full preview (`space` only when search is empty) |
 | `⌘Z` | undo the last archive when search is empty or preview is open |
@@ -74,16 +75,20 @@ The runner checks the reviewed revision, directory and group before starting and
 
 | Agent runs in | What the click does |
 | --- | --- |
-| Herdr app | Shows the agent's terminal (`herdr-app do agent.focus`) and brings Herdr forward. |
+| Herdr app | Switches directly to the clip's space, tab, and pane (`space.select` / `tab.select` / `pane.focus`, or `agent.focus` for sub-agents) and brings Herdr forward. If the originating terminal window was closed, badges indicate it and jumping switches to the still-open Herdr space instead. If that space is closed too, it uses an open space in the same directory or project, or reports that both are closed. |
 | herdr (terminal UI) | Focuses the space, tab and pane, then raises the terminal app showing herdr. |
 | Terminal.app, iTerm2 | Selects the tab running the agent (matched by tty) and raises its window. |
 | Ghostty | Ghostty doesn't expose ttys, so it focuses the terminal whose folder best matches the agent's. Two sessions in the same folder can pick the wrong one. |
+
+Clips queued outside the Herdr app always go to their own terminal first. `⌘J` opens a Herdr space for the same project only when that terminal is gone.
 
 When Codex runs commands through a background server, it can pass along only the thread ID. Agent Clip looks up the thread name in Codex’s local `session_index.jsonl` and matches it to one live Codex terminal in Herdr Core’s `terminals.json`. It saves the terminal ID without copying the title into the queue. Older clips with a thread ID can use the same lookup at jump time. If the name is missing or ambiguous, the copy still succeeds and the current terminal stays selected.
 
 Turn off automatic switching with **Jump to terminal on toast clicks and Herdr copies** in the right-click menu. Use `⌘J` in the picker or `agent-clip focus ID` in a shell for a manual jump. macOS may ask for permission to control a terminal app on the first jump.
 
-Right-click the menu bar icon for settings: project filter, toast on/off, bulk archive, open the log.
+The active window only changes what the app lists. Older clips still count in Herdr's sidebar, keep their place in a group, and turn up when you search for their exact ID. An old step stays listed while a recent step in its group is waiting for it. If an agent queues an old clip again, it returns to the list.
+
+Right-click the menu bar icon for settings: project filter, active recency window (default: last 7 days), toast on/off, bulk archive, open the log.
 
 ### In herdr
 
