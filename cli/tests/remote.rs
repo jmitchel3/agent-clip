@@ -141,8 +141,18 @@ impl Drop for Pair {
 fn clips_arrive_labelled_and_results_return() {
     let p = Pair::new("roundtrip");
     p.out("laptop", &["add", "-p", "app"], "echo here");
-    p.out("mini", &["add", "-p", "app", "-n", "log in"], "gh auth login");
+    let queued = p.out("mini", &["add", "-p", "app", "-n", "log in"], "gh auth login");
     p.follow();
+
+    // The link its agent printed finds the same clip here, whatever its ID is on this machine.
+    let meta = p.out("laptop", &["show", "mini#1", "--meta"], "");
+    let link = meta
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("Link:"))
+        .unwrap()
+        .trim();
+    assert!(queued.contains(link), "{queued}");
+    assert!(p.rows("laptop").iter().all(|r| r.get("link").is_none()));
 
     let list = p.out("laptop", &["ls"], "");
     assert!(list.contains("mini#1") && list.contains("gh auth login"), "{list}");

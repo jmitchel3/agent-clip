@@ -80,13 +80,19 @@ func finish() {
     precondition(jumps.last == 1999 && jumps.count == sampleCount + 1, "Copy newest missed the Herdr app")
     picker.copy(store.row(for: 1998)!, withCD: true)
     precondition(jumps.last == 1998 && jumps.count == sampleCount + 2, "Copy + cd missed the Herdr pane")
+    delegate.copyLinked("3f9a2c417be0d5e8")
+    precondition(board.string(forType: .string) == "echo test-1997", "Link copied the wrong clip")
+    precondition(jumps.last == 1997 && jumps.count == sampleCount + 3, "Link copy missed the Herdr app")
+    let writes = board.changeCount
+    delegate.copyLinked("0000000000000000")
+    precondition(board.changeCount == writes && delegate.toast.model.content.title == "Nothing to copy")
     delegate.jumpEnabled = false
     delegate.toastCopy(store.row(for: id)!)
     picker.copy(store.row(for: 1999)!)
-    precondition(jumps.count == sampleCount + 2, "Disabled jump setting was ignored")
+    precondition(jumps.count == sampleCount + 3, "Disabled jump setting was ignored")
     UserDefaults.standard.removeObject(forKey: "jumpToSession")
     store.queue.sync {}
-    print("Herdr jumps passed for \(surface), copy newest, Copy + cd and the disabled setting")
+    print("Herdr jumps passed for \(surface), copy newest, Copy + cd, links and the disabled setting")
     // Reopening the picker starts on the newest clip, not on the one selected last time.
     picker.prepare(project: nil, activeDirectory: nil)
     picker.model.selection = 3

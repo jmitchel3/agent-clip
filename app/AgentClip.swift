@@ -241,6 +241,13 @@ func clipMachine(_ c: Clip) -> String? {
     (c["machine"] as? String).flatMap { $0.isEmpty ? nil : $0 }
 }
 
+/// The key in `agent-clip://copy/KEY`. Links name a clip and never carry command text.
+func clipKey(from url: URL) -> String? {
+    guard url.scheme?.lowercased() == "agent-clip", url.host?.lowercased() == "copy" else { return nil }
+    let key = String(url.path.dropFirst())
+    return !key.isEmpty && key.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) } ? key : nil
+}
+
 /// `mini#55` for a clip that belongs to another machine.
 func machineLabel(_ machine: String?, _ label: String) -> String {
     guard let machine else { return label }
@@ -1855,6 +1862,7 @@ final class ClipRow: Identifiable {
     let expiration: Double
     let expired: Bool
     let id: Int
+    let key: String?
     let displayID: Int
     let period: String?
     let machine: String?
@@ -1907,6 +1915,7 @@ final class ClipRow: Identifiable {
         record = c
         self.canonicalCWD = canonicalCWD ?? (clipMachine(c) != nil ? c["cwd"] as? String ?? "" : realPath(c["cwd"] as? String ?? ""))
         id = clipID(c)
+        key = c["key"] as? String
         displayID = clipDisplayID(c)
         period = clipPeriod(c)
         machine = clipMachine(c)
@@ -2225,6 +2234,8 @@ final class AppStore {
     var groups: GroupIndex { snapshot.groups }
     private(set) var waiters: [Int: WaiterInfo] = [:]
     var onChange: ((_ confirmingCopy: Bool) -> Void)?
+    /// The snapshot now holds everything that was on disk when `refresh` was last called.
+    var onRefreshed: (() -> Void)?
 
     private func install(_ value: ClipSnapshot, confirmingCopy: Bool = false) {
         snapshot = value
@@ -2309,7 +2320,7 @@ final class AppStore {
                     self.snapshot = snapshot
                     if redraw { self.onChange?(false) }
                 }
-                if repeatRead { self.refresh() }
+                if repeatRead { self.refresh() } else { self.onRefreshed?() }
             }
         }
     }
@@ -2390,6 +2401,7 @@ final class AppStore {
     }
 
     func row(for id: Int) -> ClipRow? { snapshot.byID[id] }
+    func row(forKey key: String) -> ClipRow? { snapshot.loaded.last { $0.key == key && !$0.archived } }
 
     func undoArchive() { perform(.restore, ids: undoIDs, undo: true) }
 
@@ -4053,6 +4065,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var activeWaiters: [Int: WaiterInfo] = [:]
     var watcher: StoreWatcher?
     private var arrivals = ToastArrivals()
+    private var linkedKey: String?
     let remoteWatch = RemoteWatch()
     /// Most recently active non-Agent-Clip application, so dismissing or clicking a toast returns focus cleanly.
     var lastExternalApp: NSRunningApplication?
@@ -4154,6 +4167,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         confirmCopy(id, cmd, fromToast: true)
     }
 
+    /// An `agent-clip://copy/KEY` link from an agent's reply. Read the store before copying: the clip
+    /// may be a moment old, and the link may have just launched the app.
+    func application(_ application: NSApplication, open urls: [URL]) {
+        linkedKey = urls.compactMap(clipKey(from:)).last ?? ""
+        if watcher != nil { store.refresh() }
+    }
+
+    func copyLinked(_ key: String) {
+        guard let row = store.row(forKey: key) else {
+            toast.show(.info, title: "Nothing to copy", cmd: "This clip was archived, or it isn't on this Mac.")
+            yieldFocusToPreviousApp()
+            return
+        }
+        if row.risk == .danger { openPreview(id: row.id); return }
+        let cmd = store.copy(row.id, reviewed: row)
+        // Opening a link activates this app, unlike clicking a toast.
+        yieldFocusToPreviousApp()
+        if let cmd { confirmCopy(row.id, cmd, fromToast: true) }
+    }
+
     func openPreview(id: Int) {
         pickerLoaded = true
         herdrMonitor.refreshAsync(includeStatus: false)
@@ -4199,6 +4232,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func connectToastActions() {
+        store.onRefreshed = { [weak self] in
+            guard let self, let key = self.linkedKey else { return }
+            self.linkedKey = nil
+            self.copyLinked(key)
+        }
         toast.onTimedOut = { [weak self] in self?.showNextToast() }
         toast.onDismiss = { [weak self] dismissAll in
             guard let self else { return }
@@ -4277,6 +4315,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.remoteWatch.ensureRunning()
         }
         remoteWatch.ensureRunning()
+        // launchd starts the executable directly, which doesn't tell macOS about the link scheme.
+        DispatchQueue.global(qos: .utility).async { LSRegisterURL(Bundle.main.bundleURL as CFURL, true) }
         resolveActiveProjectAsync { _ in }
         herdrMonitor.refreshAsync(includeStatus: false)
         NSWorkspace.shared.notificationCenter.addObserver(

@@ -65,15 +65,52 @@ impl Drop for Store {
 fn add_preserves_heredoc_bytes_and_dedupes_pending() {
     let s = Store::new("add");
     let cmd = "echo \"$HOME\" 'a b'\nsecond line";
-    assert_eq!(
-        s.out(&["add", "-p", "demo", "-n", "note"], &format!("{cmd}\n")),
-        "agent-clip #1 [demo] echo \"$HOME\" 'a b' …\n"
+    let added = s.out(&["add", "-p", "demo", "-n", "note"], &format!("{cmd}\n"));
+    let (summary, link) = added.split_once('\n').unwrap();
+    assert_eq!(summary, "agent-clip #1 [demo] echo \"$HOME\" 'a b' …");
+    assert!(
+        link.starts_with("Link for your reply: [agent-clip #1](agent-clip://copy/"),
+        "{link}"
     );
     assert_eq!(s.out(&["show", "1"], ""), format!("{cmd}\n"));
     assert!(s.out(&["add", "-p", "demo"], cmd).contains("#1 [demo]"));
     assert_eq!(s.lines().len(), 1);
     s.out(&["pull", "-p", "demo"], "");
     assert!(s.out(&["add", "-p", "demo"], cmd).starts_with("agent-clip #2 "));
+}
+
+#[test]
+fn links_name_a_clip_by_a_stable_random_key() {
+    let link = |added: String| {
+        let start = added.find("agent-clip://copy/").unwrap();
+        added[start..].split(')').next().unwrap().to_owned()
+    };
+    let s = Store::new("links");
+    let first = link(s.out(&["add", "-p", "demo"], "echo one"));
+    let key = first.strip_prefix("agent-clip://copy/").unwrap();
+    assert!(
+        key.len() == 16 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "{key}"
+    );
+    assert_ne!(first, link(s.out(&["add", "-p", "demo"], "echo two")));
+    // Asking again and replacing the command both keep the link.
+    assert_eq!(first, link(s.out(&["add", "-p", "demo"], "echo one")));
+    s.out(&["replace", "1"], "echo changed");
+    assert!(s.out(&["status", "1", "--json"], "").contains(&first));
+    assert!(s
+        .out(&["show", "1", "--meta"], "")
+        .contains(&format!("Link:     {first}\n")));
+
+    // A clip queued before links existed gets one when an agent asks for it again.
+    let old = Store::new("links-old");
+    old.out(&["add", "-p", "demo"], "echo old");
+    let path = old.0.join("clips.jsonl");
+    let mut row: serde_json::Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    row.as_object_mut().unwrap().remove("key");
+    fs::write(&path, format!("{row}\n")).unwrap();
+    assert!(!old.out(&["show", "1", "--meta"], "").contains("Link:"));
+    let added = link(old.out(&["add", "-p", "demo"], "echo old"));
+    assert!(old.out(&["show", "1", "--meta"], "").contains(&added));
 }
 
 #[test]

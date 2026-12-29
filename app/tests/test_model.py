@@ -43,6 +43,12 @@ check(plainTerminal.canJump && !plainTerminal.canFocusHerdr, "A terminal tty mus
 check(!ClipRow(["agent": "codex", "session_id": ""]).canJump, "Empty thread ID cannot identify a terminal")
 check(!ClipRow(["agent": "other", "session_id": "thread"]).canJump, "Unrelated session cannot identify Codex")
 
+check(clipKey(from: URL(string: "agent-clip://copy/3f9a2c417be0d5e8")!) == "3f9a2c417be0d5e8", "Clip link not recognized")
+for link in ["agent-clip://copy/", "agent-clip://copy/12/34", "agent-clip://run/3f9a2c417be0d5e8",
+             "agent-clip://copy/rm%20-rf", "https://copy/3f9a2c417be0d5e8"] {
+    check(clipKey(from: URL(string: link)!) == nil, "Accepted \(link)")
+}
+
 let steps = [row(2, group: "setup"), row(1, group: "setup")]
 check(groupBlocker(for: steps[0], in: steps)?.id == 1, "Group order skipped earlier clip")
 check(groupBlocker(for: row(2, cwd: "/tmp/other", group: "setup"), in: steps) == nil,

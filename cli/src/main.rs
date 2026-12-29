@@ -343,6 +343,21 @@ pub fn format_short_id(display_id: i64, period: Option<&str>) -> Option<String> 
     period.and_then(period_yymm).map(|yymm| format!("{yymm}-{display_id}"))
 }
 
+/// Identifies a clip in links. Clips keep it when they sync, unlike their local ID, and a web page
+/// can't guess one to swap the clipboard.
+fn new_key() -> Result<String, String> {
+    let mut bytes = [0u8; 8];
+    if unsafe { libc::getentropy(bytes.as_mut_ptr().cast(), bytes.len()) } != 0 {
+        return Err(format!("cannot create a clip key: {}", io::Error::last_os_error()));
+    }
+    Ok(format!("{:016x}", u64::from_ne_bytes(bytes)))
+}
+
+/// Opening this copies the clip through the menu bar app.
+pub fn clip_link(key: &str) -> String {
+    format!("agent-clip://copy/{key}")
+}
+
 /// `#55` for the current month; `2611-55` for earlier months.
 pub fn format_clip_label(display_id: i64, period: Option<&str>, cur_period: &str) -> String {
     match period {
@@ -877,6 +892,9 @@ impl Store {
             if let Some(short) = format_short_id(c.display_id(), Some(&period)) {
                 value["short_id"] = json!(short);
             }
+        }
+        if let Some(link) = value["key"].as_str().map(clip_link) {
+            value["link"] = json!(link);
         }
         let expired = c.is_expired();
         if expired {
@@ -1734,6 +1752,7 @@ pub struct AddedClip {
     pub project: String,
     pub already_queued: bool,
     pub revision: u64,
+    pub key: String,
     pub safety: safety::SafetyReport,
 }
 
@@ -1781,8 +1800,12 @@ pub fn add_clip_record(opts: AddOptions) -> Result<AddedClip, String> {
         // Skip fresh clips: repeats within a day don't need another write.
         let last_active = store.value(i)["updated_at"].as_f64().unwrap_or(0.0).max(dup.ts());
         let aged = ts - last_active > 86_400.0;
-        if upgrade || deadline.is_some() || aged {
+        let known = store.value(i)["key"].as_str().map(String::from);
+        let unkeyed = known.is_none();
+        let key = known.map_or_else(new_key, Ok)?;
+        if upgrade || deadline.is_some() || aged || unkeyed {
             store.modify(i, |o| {
+                o.insert("key".into(), json!(key));
                 if upgrade {
                     o.insert("ephemeral".into(), json!(true));
                     workflow::redact_history(o);
@@ -1802,6 +1825,7 @@ pub fn add_clip_record(opts: AddOptions) -> Result<AddedClip, String> {
             period: dup.period().unwrap_or(period),
             project,
             already_queued: true,
+            key,
             safety: report,
         });
     }
@@ -1810,8 +1834,10 @@ pub fn add_clip_record(opts: AddOptions) -> Result<AddedClip, String> {
         .max_display_id_for_period(&period)
         .checked_add(1)
         .ok_or("monthly ID limit reached")?;
+    let key = new_key()?;
     let mut clip = json!({
         "id": id,
+        "key": key,
         "display_id": display_id,
         "period": period,
         "ts": ts,
@@ -1853,6 +1879,7 @@ pub fn add_clip_record(opts: AddOptions) -> Result<AddedClip, String> {
         project,
         already_queued: false,
         revision: 0,
+        key,
         safety: report,
     })
 }
@@ -1913,9 +1940,10 @@ fn cmd_add(args: &[String]) {
     let label = format_clip_label(added.display_id, Some(&added.period), &cur_period);
     let suffix = if added.already_queued { " (already queued)" } else { "" };
     emit(&format!(
-        "agent-clip {label} [{}] {}{suffix}\n",
+        "agent-clip {label} [{}] {}{suffix}\nLink for your reply: [agent-clip {label}]({})\n",
         added.project,
-        first_line(cmd, 70)
+        first_line(cmd, 70),
+        clip_link(&added.key)
     ));
 }
 
@@ -2035,6 +2063,9 @@ fn cmd_show(args: &[String]) {
     match c.short_id() {
         Some(short) => out += &format!("  Ref:      {short} (@{})\n", c.id()),
         None => out += &format!("  Stored:   @{}\n", c.id()),
+    }
+    if let Some(link) = val["link"].as_str() {
+        out += &format!("  Link:     {link}\n");
     }
     out += &format!("  Queued:   {}\n", local_mdhm(c.ts()));
     out += &format!("  Agent:    {}\n", c.agent());
