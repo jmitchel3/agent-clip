@@ -236,8 +236,19 @@ func formatClipLabel(displayID: Int, period: String?, currentPeriod cur: String 
     return "#\(displayID)"
 }
 
+/// The machine that owns a clip mirrored by `agent-clip remote`, or nil for clips queued here.
+func clipMachine(_ c: Clip) -> String? {
+    (c["machine"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+}
+
+/// `mini#55` for a clip that belongs to another machine.
+func machineLabel(_ machine: String?, _ label: String) -> String {
+    guard let machine else { return label }
+    return label.hasPrefix("#") ? machine + label : "\(machine)#\(label)"
+}
+
 func clipDisplayLabel(_ c: Clip, currentPeriod cur: String = currentPeriod()) -> String {
-    formatClipLabel(displayID: clipDisplayID(c), period: clipPeriod(c), currentPeriod: cur)
+    machineLabel(clipMachine(c), formatClipLabel(displayID: clipDisplayID(c), period: clipPeriod(c), currentPeriod: cur))
 }
 
 func clipStatus(_ c: Clip) -> String {
@@ -303,14 +314,15 @@ final class ClipStore {
                       clipID(c) >= 0 else { continue }
                 if !includeArchived && c["archived"] as? Bool == true { archived.insert(bytes); continue }
                 let cwd = c["cwd"] as? String ?? ""
-                let canonical = usedPaths[cwd] ?? paths[cwd] ?? resolvePath(cwd)
+                // Another machine's folder must not be resolved through this one's symlinks.
+                let canonical = clipMachine(c) != nil ? cwd : usedPaths[cwd] ?? paths[cwd] ?? resolvePath(cwd)
                 row = ClipRow(c, canonicalCWD: canonical, now: time)
             }
             if row.archived {
                 archived.insert(bytes)
                 if !includeArchived { continue }
             }
-            usedPaths[row.cwd ?? ""] = row.canonicalCWD
+            if row.machine == nil { usedPaths[row.cwd ?? ""] = row.canonicalCWD }
             if !row.expired { expiry = min(expiry, row.expiration) }
             live[bytes] = row
             ordered.append(row)
@@ -750,7 +762,7 @@ final class HerdrSidebar {
         guard let panes = herdrRequest("pane.list")?["panes"] as? [Clip] else { return }
         let groups = GroupIndex(snapshot.rows)
         var pending: [String: Int] = [:]
-        for row in snapshot.rows where row.pending && groups.blocker(for: row) == nil {
+        for row in snapshot.rows where row.machine == nil && row.pending && groups.blocker(for: row) == nil {
             pending[row.project, default: 0] += 1
         }
         var spaces: [String: Set<String>] = [:]
@@ -852,8 +864,24 @@ private let herdrAppTimeout: Double = {
 }()
 
 private func runHerdrApp(_ args: [String]) -> (ok: Bool, stdout: Data, stderr: String) {
-    precondition(!Thread.isMainThread)
     guard let bin = herdrAppBinaryURL() else { return (false, Data(), "herdr-app not installed") }
+    return runTool(bin, args)
+}
+
+/// Folder of a terminal on another machine, which Herdr Core's local state file doesn't list.
+private func remoteTerminalDirectory(_ address: String) -> String? {
+    let env = ProcessInfo.processInfo.environment
+    let bin = env["AGENT_CLIP_HC_BIN"].flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
+        ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".local/bin/hc")
+    guard address.contains("/"), FileManager.default.isExecutableFile(atPath: bin.path) else { return nil }
+    let res = runTool(bin, ["get", address, "--json"])
+    guard res.ok, let reply = (try? JSONSerialization.jsonObject(with: res.stdout)) as? Clip else { return nil }
+    let terminal = reply["terminal"] as? Clip ?? reply
+    return ["last_cwd", "cwd"].lazy.compactMap { terminal[$0] as? String }.first { !$0.isEmpty }
+}
+
+private func runTool(_ bin: URL, _ args: [String]) -> (ok: Bool, stdout: Data, stderr: String) {
+    precondition(!Thread.isMainThread)
     let p = Process()
     p.executableURL = bin
     p.arguments = args
@@ -1034,7 +1062,14 @@ struct HerdrDesktopState: Equatable {
 
         var spaceLiveCWDs: [String: [HerdrSpaceCWD]] = [:]
         var spaceFolderFallback: [String: HerdrSpaceCWD] = [:]
-        for space in spaces where space.machine == nil {
+        for space in spaces {
+            if space.machine != nil {
+                if let folder = space.folder, !folder.isEmpty, folder != "/" {
+                    let name = (folder as NSString).lastPathComponent
+                    spaceFolderFallback[space.id] = HerdrSpaceCWD(cwd: folder, project: name)
+                }
+                continue
+            }
             var cwds: [HerdrSpaceCWD] = []
             for tab in space.tabs {
                 for term in tab.terminals {
@@ -1056,7 +1091,7 @@ struct HerdrDesktopState: Equatable {
             if stRes.ok, let stObj = (try? JSONSerialization.jsonObject(with: stRes.stdout)) as? [String: Any] {
                 if let pane = stObj["focused_pane"] as? String,
                    let term = paneToTerminal[pane],
-                   let dir = core[term]?.cwd, !dir.isEmpty {
+                   let dir = core[term]?.cwd ?? remoteTerminalDirectory(term), !dir.isEmpty {
                     focusedDir = dir
                 } else if let agent = stObj["agent"] as? String,
                           let dir = core[agent]?.cwd, !dir.isEmpty {
@@ -1148,7 +1183,8 @@ struct HerdrDesktopState: Equatable {
     func resolve(for row: ClipRow) -> HerdrTarget {
         guard available else { return .none }
         let effectiveTerm: String? = row.hcTerminal ?? {
-            guard row.tty == nil, row.herdrPane == nil, row.agent == "codex", let sid = row.sessionID else { return nil }
+            guard row.machine == nil, row.tty == nil, row.herdrPane == nil, row.agent == "codex",
+                  let sid = row.sessionID else { return nil }
             return codexThreadsBySession[sid]
         }()
 
@@ -1167,7 +1203,8 @@ struct HerdrDesktopState: Equatable {
                 ?? .terminalAndSpaceClosed(spaceName: row.hcSpaceName)
         }
         // A clip with its own pane or tty, or an unidentified Codex session, may still have a live terminal.
-        guard !row.canJump, let space = openSpace(for: row) else { return .none }
+        // On another machine, none of those can be reached from here, so its open space is the best answer.
+        guard row.machine != nil || !row.canJump, let space = openSpace(for: row) else { return .none }
         return .spaceOpen(spaceID: space.id, spaceName: space.name)
     }
 
@@ -1213,13 +1250,14 @@ struct HerdrDesktopState: Equatable {
         if let saved = row.hcSpace, let space = spacesByID[saved] { return space }
         // 2. Finished terminal record still present in herdr-core's terminals.json.
         if let term = row.hcTerminal, let sid = coreByAddress[term]?.spaceID, let space = spacesByID[sid] { return space }
-        // 3. Match open local spaces by live terminal directories (space.folder goes stale).
+        // 3. Match open spaces on the clip's machine by live terminal directories (space.folder
+        // goes stale). Only local terminals report a directory here.
         let wantCWD = isGenericDirPath(row.canonicalCWD, homePath: homePath) ? nil : row.canonicalCWD
         let wantProject = (!row.project.isEmpty && row.project != "system" && row.project != "misc") ? row.project : nil
         let wantName = row.hcSpaceName
 
         var best: (tier: Int, matches: Int, exactName: Bool, active: Bool, space: HerdrAppSpace)?
-        for space in spaces where space.machine == nil {
+        for space in spaces where space.machine == row.machine {
             let cwds = spaceLiveCWDs[space.id] ?? []
             var tier = 0
             var matches = 0
@@ -1615,6 +1653,11 @@ func jumpToOrigin(_ row: ClipRow,
             }
         }
 
+        if let machine = row.machine {
+            DispatchQueue.main.async { onFeedback?(.unavailable("No open Herdr space on \(machine) matches this clip")) }
+            return
+        }
+
         // Never fall through to a potentially recycled tty when the clip originated in Herdr desktop app.
         if row.hcTerminal != nil || row.hcSpace != nil {
             DispatchQueue.main.async {
@@ -1666,7 +1709,7 @@ func validateClipCopy(id: Int, lines: [StoreLine], expected: ClipRow? = nil) thr
     let cwd = realPath(c["cwd"] as? String ?? "")
     for line in lines {
         guard let other = line.clip, clipID(other) < id, other["archived"] as? Bool != true,
-              other["group"] as? String == group,
+              other["group"] as? String == group, clipMachine(other) == clipMachine(c),
               (other["project"] as? String ?? "") == (c["project"] as? String ?? ""),
               clipStatus(other) != "succeeded", realPath(other["cwd"] as? String ?? "") == cwd else { continue }
         throw StoreError(message: "Finish or archive \(clipDisplayLabel(other, currentPeriod: curPeriod)) before copying this group step.")
@@ -1814,6 +1857,7 @@ final class ClipRow: Identifiable {
     let id: Int
     let displayID: Int
     let period: String?
+    let machine: String?
     let cmd: String
     let displayCmd: String
     let lineCount: Int
@@ -1839,7 +1883,7 @@ final class ClipRow: Identifiable {
     // Detached Codex tools can leave only a thread ID. The CLI/app resolves
     // these on the worker, including clips queued before origin recovery.
     var canFocusHerdr: Bool {
-        herdrPane != nil || hcTerminal != nil || hcSpace != nil ||
+        machine != nil || herdrPane != nil || hcTerminal != nil || hcSpace != nil ||
             (tty == nil && agent == "codex" && sessionID != nil)
     }
     var canJump: Bool { canFocusHerdr || tty != nil }
@@ -1856,15 +1900,16 @@ final class ClipRow: Identifiable {
     var toastNote: String { [context, note].filter { !$0.isEmpty }.joined(separator: "\n") }
     var shortID: String? { formatShortID(displayID: displayID, period: period) }
     func displayLabel(currentPeriod cur: String = currentPeriod()) -> String {
-        formatClipLabel(displayID: displayID, period: period, currentPeriod: cur)
+        machineLabel(machine, formatClipLabel(displayID: displayID, period: period, currentPeriod: cur))
     }
 
     init(_ c: Clip, canonicalCWD: String? = nil, now: Double = Date().timeIntervalSince1970, previous: ClipRow? = nil) {
         record = c
-        self.canonicalCWD = canonicalCWD ?? realPath(c["cwd"] as? String ?? "")
+        self.canonicalCWD = canonicalCWD ?? (clipMachine(c) != nil ? c["cwd"] as? String ?? "" : realPath(c["cwd"] as? String ?? ""))
         id = clipID(c)
         displayID = clipDisplayID(c)
         period = clipPeriod(c)
+        machine = clipMachine(c)
         let expiresAt = (c["expires_at"] as? NSNumber)?.doubleValue
         expiration = expiresAt.flatMap { $0 > 0 ? $0 : nil } ?? .infinity
         expired = now >= expiration
@@ -1908,7 +1953,7 @@ final class ClipRow: Identifiable {
         sensitive = safety.sensitive || ((c["sensitive"] as? Bool) == true)
         controlChars = safety.controlChars
         let short = formatShortID(displayID: displayID, period: period)
-        searchText = [cmd, note, project, cwd ?? "", branch ?? "", agent, group ?? "", period ?? "", short ?? ""]
+        searchText = [cmd, note, project, cwd ?? "", branch ?? "", agent, group ?? "", period ?? "", short ?? "", machine ?? ""]
             .filter { !$0.isEmpty }
             .joined(separator: " ")
             .lowercased()
@@ -1920,7 +1965,7 @@ final class ClipRow: Identifiable {
         if self === other { return true }
         guard id == other.id, revision == other.revision, status == other.status,
               archived == other.archived, copies == other.copies, expired == other.expired,
-              redacted == other.redacted, sensitive == other.sensitive,
+              machine == other.machine, redacted == other.redacted, sensitive == other.sensitive,
               canonicalCWD == other.canonicalCWD, project == other.project,
               note == other.note, group == other.group, agent == other.agent,
               branch == other.branch, worktree == other.worktree,
@@ -1928,7 +1973,7 @@ final class ClipRow: Identifiable {
               cmd.utf8.elementsEqual(other.cmd.utf8) else { return false }
         var left = record
         var right = other.record
-        for key in ["history", "copies", "updated_at", "completed_at"] {
+        for key in ["history", "copies", "updated_at", "completed_at", "peer"] {
             left.removeValue(forKey: key)
             right.removeValue(forKey: key)
         }
@@ -1971,6 +2016,7 @@ func fuzzyMatchScore(haystack: String, tokens: [String]) -> Int? {
 }
 
 struct GroupKey: Hashable {
+    let machine: String?
     let project: String
     let group: String
     let cwd: String
@@ -1983,7 +2029,7 @@ final class GroupIndex {
     init(_ rows: [ClipRow]) {
         for row in rows {
             guard !row.archived, let group = row.group, row.status != "succeeded" else { continue }
-            let key = GroupKey(project: row.project, group: group, cwd: row.canonicalCWD)
+            let key = GroupKey(machine: row.machine, project: row.project, group: group, cwd: row.canonicalCWD)
             if let existing = earliest[key] {
                 if row.id < existing.id { earliest[key] = row }
             } else {
@@ -1994,14 +2040,14 @@ final class GroupIndex {
 
     func blocker(for row: ClipRow) -> ClipRow? {
         guard let group = row.group else { return nil }
-        let key = GroupKey(project: row.project, group: group, cwd: row.canonicalCWD)
+        let key = GroupKey(machine: row.machine, project: row.project, group: group, cwd: row.canonicalCWD)
         guard let first = earliest[key], first.id < row.id else { return nil }
         return first
     }
 
     func nextStep(for row: ClipRow) -> ClipRow? {
         guard let group = row.group else { return nil }
-        let key = GroupKey(project: row.project, group: group, cwd: row.canonicalCWD)
+        let key = GroupKey(machine: row.machine, project: row.project, group: group, cwd: row.canonicalCWD)
         return earliest[key]
     }
 }
@@ -2359,7 +2405,7 @@ final class AppStore {
             reportStoreError(StoreError(message: "Finish or archive \(blocker.displayLabel()) before copying this group step."))
             return nil
         }
-        let payload = withCD && row.canonicalCWD != activeDir
+        let payload = withCD && (row.machine != nil || row.canonicalCWD != activeDir)
             ? wrapWithCD(row.cmd, clipCwd: row.cwd, activeDir: nil) : row.cmd
         let concealed = row.sensitive || row.record["ephemeral"] as? Bool == true
         guard writeClipboard(payload, concealed) else {
@@ -2591,8 +2637,9 @@ final class PickerModel: ObservableObject {
         herdrState.resolve(for: row)
     }
 
+    /// The machine badge already covers clips from elsewhere, where paths can't be compared.
     func isDifferentDirectory(_ row: ClipRow) -> Bool {
-        guard let active = activeDirectory, !active.isEmpty, !row.canonicalCWD.isEmpty else { return false }
+        guard row.machine == nil, let active = activeDirectory, !active.isEmpty, !row.canonicalCWD.isEmpty else { return false }
         return row.canonicalCWD != active
     }
 
@@ -2708,6 +2755,11 @@ final class PickerModel: ObservableObject {
             let hits = exact { $0.displayID == num && $0.period == period }
             if !hits.isEmpty { setItems(hits); return }
         }
+        if let sep = q.firstIndex(of: "#"), sep != q.startIndex {
+            let rest = String(q[q.index(after: sep)...])
+            let hits = exact { $0.machine == String(q[..<sep]) && (String($0.displayID) == rest || $0.shortID == rest) }
+            if !hits.isEmpty { setItems(hits); return }
+        }
         if let dash = q.lastIndex(of: "-"), dash != q.startIndex,
            let period = parsePeriodPrefix(String(q[..<dash])),
            let num = Int(String(q[q.index(after: dash)...])), num > 0 {
@@ -2802,7 +2854,7 @@ struct RowView: View, Equatable {
                     .font(.system(size: 13, design: .monospaced))
                     .lineLimit(3)
                     .frame(maxWidth: .infinity, alignment: .leading)
-                if !row.context.isEmpty || waiter != nil || row.risk != .none || row.sensitive || differentDir || hasHerdrStatusBadge {
+                if !row.context.isEmpty || row.machine != nil || waiter != nil || row.risk != .none || row.sensitive || differentDir || hasHerdrStatusBadge {
                     HStack(spacing: 5) {
                         if let waiter {
                             Text("⏳ \(waiter.label)")
@@ -2811,6 +2863,15 @@ struct RowView: View, Equatable {
                                 .padding(.vertical, 1)
                                 .foregroundStyle(.white)
                                 .background(Capsule().fill(Color.indigo))
+                        }
+                        if let machine = row.machine {
+                            Text("on \(machine)")
+                                .font(.system(size: 9, weight: .semibold))
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .foregroundStyle(.blue)
+                                .background(Capsule().fill(Color.blue.opacity(0.16)))
+                                .help("Run this command on \(machine)")
                         }
                         if row.risk == .danger {
                             Text("Destructive\(row.riskReason.map { ": \($0)" } ?? "")")
@@ -2921,6 +2982,7 @@ struct ClipDetailView: View {
                         } else {
                             Text("Stored ID: @\(row.id)")
                         }
+                        if let machine = row.machine { Text("Machine: \(machine)").foregroundStyle(.blue) }
                         Text("Directory: \(row.cwd ?? "Unknown")")
                         if let worktree = row.worktree { Text("Worktree: \(worktree)") }
                         if let branch = row.branch { Text("Branch: \(branch)") }
@@ -3446,6 +3508,7 @@ final class ToastModel: ObservableObject {
         var riskReason: String?
         var sensitive = false
         var differentDir = false
+        var machine: String?
         var queueIndex = 0
         var queueCount = 0
     }
@@ -3534,9 +3597,10 @@ struct ToastView: View {
 
     @ViewBuilder
     private func badges(_ content: ToastModel.Content) -> some View {
-        if content.riskLevel != .none || content.sensitive || content.differentDir {
+        if content.riskLevel != .none || content.sensitive || content.differentDir || content.machine != nil {
             let reason = content.riskReason.map { ": \($0)" } ?? ""
             HStack(spacing: 5) {
+                if let machine = content.machine { badge("on \(machine)", color: .blue) }
                 if content.riskLevel == .danger {
                     badge("Destructive" + reason, color: .red)
                 } else if content.riskLevel == .caution {
@@ -3667,7 +3731,7 @@ final class ToastController {
                                         lineCount: cmd.isEmpty ? 0 : cmd.components(separatedBy: "\n").count,
                                         note: note, footer: footer, waiterLabel: waiterLabel, riskLevel: riskLevel,
                                         riskReason: riskReason, sensitive: sensitive, differentDir: differentDir,
-                                        queueIndex: queueIndex, queueCount: queueCount)
+                                        machine: row?.machine, queueIndex: queueIndex, queueCount: queueCount)
         let changed = model.content != content
         if changed { model.content = content }
         switch style {
@@ -3907,6 +3971,53 @@ final class CopyMenuRow: NSView {
     }
 }
 
+// MARK: - Clips from other machines
+
+/// Keeps `agent-clip remote watch` running while machines are configured. The CLI does the work,
+/// exits when the machine list changes, and stops when this process closes its stdin.
+final class RemoteWatch {
+    private let configURL = storeDir.appendingPathComponent("machines.json")
+    private var process: Process?
+    private var input: Pipe?
+    private var starting = false
+    private var notBefore = Date.distantPast
+
+    /// Called at launch and whenever the store directory changes.
+    func ensureRunning() {
+        dispatchPrecondition(condition: .onQueue(.main))
+        guard process == nil, !starting, FileManager.default.fileExists(atPath: configURL.path) else { return }
+        starting = true
+        // A watcher that keeps failing (an older CLI, say) is retried at a slow, steady rate.
+        DispatchQueue.main.asyncAfter(deadline: .now() + max(0, notBefore.timeIntervalSinceNow)) { [weak self] in
+            self?.start()
+        }
+    }
+
+    private func start() {
+        DispatchQueue.global(qos: .utility).async {
+            let p = cliProcess(["remote", "watch", "--attached"])
+            DispatchQueue.main.async {
+                self.starting = false
+                guard let p, FileManager.default.fileExists(atPath: self.configURL.path) else { return }
+                let input = Pipe()
+                p.standardInput = input
+                let started = Date()
+                p.terminationHandler = { _ in
+                    DispatchQueue.main.async {
+                        self.process = nil
+                        self.input = nil
+                        self.notBefore = Date().addingTimeInterval(Date().timeIntervalSince(started) < 5 ? 30 : 0)
+                        self.ensureRunning()
+                    }
+                }
+                guard (try? p.run()) != nil else { return }
+                self.process = p
+                self.input = input
+            }
+        }
+    }
+}
+
 // MARK: - App
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
@@ -3942,6 +4053,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var activeWaiters: [Int: WaiterInfo] = [:]
     var watcher: StoreWatcher?
     private var arrivals = ToastArrivals()
+    let remoteWatch = RemoteWatch()
     /// Most recently active non-Agent-Clip application, so dismissing or clicking a toast returns focus cleanly.
     var lastExternalApp: NSRunningApplication?
     /// Project and directory of the front terminal tab, resolved when the menu opens or a terminal activates.
@@ -4160,7 +4272,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             self.storeChanged(confirmingCopy: confirmingCopy)
         }
-        watcher = StoreWatcher { [weak self] in self?.store.refresh() }
+        watcher = StoreWatcher { [weak self] in
+            self?.store.refresh()
+            self?.remoteWatch.ensureRunning()
+        }
+        remoteWatch.ensureRunning()
         resolveActiveProjectAsync { _ in }
         herdrMonitor.refreshAsync(includeStatus: false)
         NSWorkspace.shared.notificationCenter.addObserver(
@@ -4265,7 +4381,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return
         }
         let differentDir = activeDirectory.flatMap { active in
-            !row.canonicalCWD.isEmpty && row.canonicalCWD != active
+            row.machine == nil && !row.canonicalCWD.isEmpty && row.canonicalCWD != active
         } ?? false
         let waiterLabel = activeWaiters[row.id]?.label
         let footer = row.risk == .danger
@@ -4420,7 +4536,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let blockText = blocker.map { "Waiting for \($0.displayLabel(currentPeriod: curPeriod))" } ?? ""
             let waitSub = activeWaiters[row.id].map { $0.label } ?? ""
             if #available(macOS 14.4, *) {
-                item.subtitle = [waitSub, blockText, row.status.capitalized, when, row.context, note]
+                item.subtitle = [row.machine.map { "on \($0)" } ?? "", waitSub, blockText, row.status.capitalized, when, row.context, note]
                     .filter { !$0.isEmpty }
                     .joined(separator: " · ")
             }

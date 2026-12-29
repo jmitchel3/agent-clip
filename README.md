@@ -18,6 +18,7 @@ agent-clip gives every agent session one shared queue. Agents drop commands in. 
 - **One clipboard for every agent.** All sessions write to `~/.agent-clip/clips.jsonl`.
 - **Sorted by project, with worktree context.** Worktrees share a project tab, while each command retains its exact directory, worktree root, and branch. Identical commands in different folders stay separate.
 - **It knows where you are.** The picker opens on the project in your front terminal (Terminal.app, iTerm2, Ghostty, or Herdr).
+- **Works across machines.** Follow a remote machine, and commands its agents queue appear on this Mac.
 - **Preserve shell syntax.** A quoted heredoc keeps quotes, `$vars`, spaces and internal line breaks intact. The CLI strips newline characters at both ends.
 - **Review the whole command.** Expand a clip to read its complete script, note, directory, and originating agent before copying it.
 - **Know what happened.** Track queued, copied, inserted, succeeded, and failed commands. Copying is a handoff; completion is recorded separately.
@@ -135,6 +136,34 @@ rows = [["state_icon", "workspace", "$clips"], ["branch", "git_status"]]
 A space counts ready queued commands for every project open in its panes. Group steps waiting on an earlier step are excluded. The count refreshes when clips change (from the CLI, the picker or the menu bar app) and when panes, tabs or spaces open or change focus. `agent-clip herdr-sync` refreshes it by hand.
 
 `agent-clip pick` also works on its own in any terminal: it prints the chosen command, so `cmd=$(agent-clip pick)` works.
+
+## Clips from other machines
+
+Install the same release of Agent Clip on both machines. Then, on the Mac you sit at, follow the other one:
+
+```bash
+agent-clip remote add cfe-mac-mini             # a machine Herdr knows (see: hc machine ls)
+agent-clip remote add build --ssh me@build     # any host you can reach with an SSH key
+```
+
+The menu bar app keeps followed machines in sync. New commands show a toast, and your copies, results and archives go back to the machine that owns the clip. An agent there running `agent-clip wait` wakes up when you mark the command done here.
+
+- **Labels name the machine.** `cfe-mac-mini#12` is the clip its agent calls `#12`. Use that form in the CLI and in picker search. A bare `12` always means a clip queued here.
+- **Copying takes you there.** In the Herdr app, a copy switches to the agent's terminal on that machine, or to its space if the terminal closed. Paste the command there.
+- **Remote commands stay out of local shells.** `ac`, `pull`, `run` and pane insertion refuse them. **Copy + cd** always includes the remote folder.
+- **The owner decides conflicts.** If an agent replaces a command before your result arrives, the new command stays queued.
+- **Lost connections recover.** Edits you make while a machine is unreachable are kept and sent later.
+
+| Command | What it does |
+| --- | --- |
+| `agent-clip remote ls` | Shows each machine and any connection problem. |
+| `agent-clip remote rm NAME` | Stops following. Clips stay queued on that machine and become archived history here. |
+| `agent-clip remote sync` | Syncs once, without the app. |
+| `agent-clip remote watch` | Keeps syncing without the app. |
+
+A machine added by name uses the connection Herdr already holds, so password logins work. With `--ssh`, key authentication must work without a prompt. If `agent-clip` isn't on the remote PATH or in `~/.local/bin`, pass its location with `--command`.
+
+Followed clips are copied into this Mac's store, including their command text. The [retention rules](#expiry-and-retention) apply on both machines.
 
 ## Completion and retries
 
@@ -268,6 +297,7 @@ agent-clip restore 12                 # undo archive
 agent-clip projects                   # projects with clip counts
 agent-clip mv-project old new         # retag clips after renaming a repo
 agent-clip stats [-p project] [-d 7]  # repeated handoffs and recorded outcomes
+agent-clip remote add NAME [--ssh DEST]  # follow clips queued on another machine
 agent-clip mcp                        # run built-in stdio MCP server (JSON-RPC 2.0)
 agent-clip doctor                     # check store, permissions, LaunchAgent, signing, and integrations
 agent-clip completions zsh|bash|fish  # print shell completion script
