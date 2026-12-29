@@ -23,6 +23,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod herdr;
 mod mcp;
 mod pick;
+mod remote;
 mod run;
 mod safety;
 mod terminal;
@@ -32,7 +33,7 @@ mod workflow;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const USAGE: &str =
-    "usage: agent-clip {add,ls,show,copy,pull,pick,run,edit,next,status,wait,done,failed,requeue,restore,replace,archive,mv-project,projects,stats,focus,herdr-sync,mcp,doctor,completions} ...
+    "usage: agent-clip {add,ls,show,copy,pull,pick,run,edit,next,status,wait,done,failed,requeue,restore,replace,archive,mv-project,projects,stats,focus,remote,herdr-sync,mcp,doctor,completions} ...
 
 Shared clipboard of shell commands that AI agents hand to the user.
 
@@ -71,13 +72,18 @@ Shared clipboard of shell commands that AI agents hand to the user.
   stats [-p PROJECT] [-d DAYS] [-t TOP]
                          frequent commands: alias / tooling candidates
   focus ID [--any]       show the herdr pane/app (or terminal tab with --any) that queued a clip
+  remote add NAME [--ssh DEST] [--command CMD]
+                         follow clips queued on another machine (NAME from `hc machine ls`, or --ssh)
+  remote ls | rm NAME | sync [NAME] | watch
+                         show, stop, refresh once, or keep syncing the machines you follow
   herdr-sync             publish pending counts per herdr space ($clips token)
   mcp                    run the built-in stdio MCP server (JSON-RPC 2.0)
   doctor                 check store health, permissions, LaunchAgent, signing, and integrations
   completions SHELL      print shell completion script (zsh | bash | fish)
 
 Clip numbers reset to #1 each month. ID accepts a display number (55 or #55),
-a compact month ref (2612-55 or 2026-12#55), or a permanent stored ID (@2055).";
+a compact month ref (2612-55 or 2026-12#55), a permanent stored ID (@2055), or a clip
+on a machine you follow (mini#55).";
 
 fn die(msg: &str) -> ! {
     eprintln!("agent-clip: {msg}");
@@ -182,6 +188,8 @@ struct Clip {
     ephemeral: Option<bool>,
     expires_at: Option<f64>,
     redacted: Option<bool>,
+    updated_at: Option<f64>,
+    machine: Option<String>,
 }
 
 /// A monthly number can be reused. Only this pair identifies the command that was reviewed.
@@ -209,10 +217,27 @@ impl Clip {
         format_short_id(self.display_id(), self.period().as_deref())
     }
     fn label(&self, cur_period: &str) -> String {
-        format_clip_label(self.display_id(), self.period().as_deref(), cur_period)
+        let label = format_clip_label(self.display_id(), self.period().as_deref(), cur_period);
+        machine_label(self.machine(), label)
     }
     fn label_with_short(&self) -> String {
-        format_label_with_short(self.display_id(), self.period().as_deref())
+        let label = format_label_with_short(self.display_id(), self.period().as_deref());
+        machine_label(self.machine(), label)
+    }
+    /// The machine that owns this clip, or None for clips queued here.
+    fn machine(&self) -> Option<&str> {
+        self.machine.as_deref().filter(|s| !s.is_empty())
+    }
+    /// Commands from another machine must never be loaded into a shell on this one.
+    fn require_local(&self) -> Result<(), String> {
+        match self.machine() {
+            None => Ok(()),
+            Some(machine) => Err(format!(
+                "{} runs on {machine}; copy it, or jump to its terminal with: agent-clip focus @{}",
+                self.label(&current_period()),
+                self.id()
+            )),
+        }
     }
     fn cli_ref(&self, cur_period: &str) -> String {
         match self.period() {
@@ -328,6 +353,15 @@ pub fn format_clip_label(display_id: i64, period: Option<&str>, cur_period: &str
     }
 }
 
+/// `mini#55` for a clip that belongs to another machine.
+pub fn machine_label(machine: Option<&str>, label: String) -> String {
+    match machine {
+        Some(machine) if label.starts_with('#') => format!("{machine}{label}"),
+        Some(machine) => format!("{machine}#{label}"),
+        None => label,
+    }
+}
+
 /// Explicit label that always pairs bare `#55` with its compact code, e.g. `#55 (2612-55)`.
 pub fn format_label_with_short(display_id: i64, period: Option<&str>) -> String {
     match format_short_id(display_id, period) {
@@ -360,6 +394,8 @@ pub enum ClipRef {
     Canonical(i64),
     PeriodDisplay(String, i64),
     DisplayOrCanonical(i64),
+    /// A display number on another machine, with its month when given.
+    Machine(String, Option<String>, i64),
 }
 
 impl ClipRef {
@@ -374,6 +410,13 @@ impl ClipRef {
                     return Some(Self::PeriodDisplay(period, n));
                 }
             }
+        }
+        if let Some((machine, rest)) = s.split_once('#').filter(|(left, _)| remote::valid_name(left)) {
+            return match Self::parse(rest)? {
+                Self::DisplayOrCanonical(n) => Some(Self::Machine(machine.into(), None, n)),
+                Self::PeriodDisplay(period, n) => Some(Self::Machine(machine.into(), Some(period), n)),
+                _ => None,
+            };
         }
         if let Some((left, right)) = s.rsplit_once('-') {
             if let Some(period) = parse_period_prefix(left) {
@@ -396,6 +439,7 @@ struct ScannedHeader {
     period: Option<String>,
     ts: Option<f64>,
     archived: Option<bool>,
+    remote: bool,
 }
 
 impl ScannedHeader {
@@ -418,6 +462,7 @@ impl ScannedHeader {
                 self.effective_display_id() == Some(*num) && self.effective_period().as_deref() == Some(period.as_str())
             }
             ClipRef::DisplayOrCanonical(num) => self.effective_display_id() == Some(*num) || self.id == Some(*num),
+            ClipRef::Machine(_, _, num) => self.remote && self.effective_display_id() == Some(*num),
         }
     }
 }
@@ -503,6 +548,8 @@ fn scan_top_level(raw: &str) -> ScannedHeader {
                             if let Some(v) = scan_i64(&mut i) {
                                 hdr.display_id = Some(v);
                             }
+                        } else if key == b"machine" {
+                            hdr.remote = i + 1 < n && b[i] == b'"' && b[i + 1] != b'"';
                         } else if key == b"ts" {
                             let num_start = i;
                             while i < n && matches!(b[i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
@@ -584,6 +631,7 @@ struct Entry {
     display_id: Option<i64>,
     period: Option<String>,
     ts: Option<f64>,
+    remote: bool,
     clip: Option<Clip>,
 }
 
@@ -682,12 +730,14 @@ impl Store {
                     .and_then(|c| c.period.as_deref().filter(|s| !s.is_empty()).map(String::from))
                     .or(scanned.period);
                 let ts = clip.as_ref().and_then(|c| c.ts).or(scanned.ts);
+                let remote = clip.as_ref().map_or(scanned.remote, |c| c.machine().is_some());
                 Some(Entry {
                     raw,
                     id,
                     display_id,
                     period,
                     ts,
+                    remote,
                     clip,
                 })
             })
@@ -712,6 +762,8 @@ impl Store {
         let mut bounds = None;
         self.entries
             .iter()
+            // Clips from other machines keep the numbers they were given there.
+            .filter(|e| !e.remote)
             .filter(|e| {
                 if let Some(stored) = e.period.as_deref().filter(|s| !s.is_empty()) {
                     return stored == period;
@@ -758,21 +810,41 @@ impl Store {
         let parsed = ClipRef::parse(ident)?;
         match parsed {
             ClipRef::Canonical(id) => self.find_canonical(id),
+            // A bare number always means a clip queued here. Other machines reuse the same
+            // numbers, so theirs need the machine name.
             ClipRef::PeriodDisplay(period, num) => self
                 .clips()
                 .rev()
-                .find(|(_, c)| c.display_id() == num && c.period().as_deref() == Some(period.as_str()))
+                .find(|(_, c)| {
+                    c.machine().is_none() && c.display_id() == num && c.period().as_deref() == Some(period.as_str())
+                })
                 .map(|(i, _)| i),
             ClipRef::DisplayOrCanonical(num) => {
                 // Prefer newest unarchived clip matching display_id, then newest archived
                 // clip matching display_id, then fall back to the permanent canonical ID.
-                if let Some((i, _)) = self.clips().rev().find(|(_, c)| c.display_id() == num && !c.archived()) {
-                    return Some(i);
-                }
-                if let Some((i, _)) = self.clips().rev().find(|(_, c)| c.display_id() == num) {
-                    return Some(i);
-                }
-                self.find_canonical(num)
+                let own = || {
+                    self.clips()
+                        .rev()
+                        .filter(|(_, c)| c.machine().is_none() && c.display_id() == num)
+                };
+                own()
+                    .find(|(_, c)| !c.archived())
+                    .or_else(|| own().next())
+                    .map(|(i, _)| i)
+                    .or_else(|| self.find_canonical(num))
+            }
+            ClipRef::Machine(machine, period, num) => {
+                let theirs = || {
+                    self.clips().rev().filter(|(_, c)| {
+                        c.machine() == Some(machine.as_str())
+                            && c.display_id() == num
+                            && (period.is_none() || c.period() == period)
+                    })
+                };
+                theirs()
+                    .find(|(_, c)| !c.archived())
+                    .or_else(|| theirs().next())
+                    .map(|(i, _)| i)
             }
         }
     }
@@ -795,6 +867,7 @@ impl Store {
     fn public_value(&self, i: usize) -> Value {
         let c = self.clip(i);
         let mut value = self.value(i);
+        value.as_object_mut().unwrap().remove("peer");
         value["display_id"] = json!(c.display_id());
         value["revision"] = json!(c.revision());
         value["archived"] = json!(c.archived());
@@ -815,6 +888,25 @@ impl Store {
             workflow::redact_history(value.as_object_mut().unwrap());
         }
         value
+    }
+
+    /// Append a complete row in memory.
+    fn push(&mut self, row: &Value) {
+        self.entries.push(Entry {
+            raw: row.to_string(),
+            id: None,
+            display_id: None,
+            period: None,
+            ts: None,
+            remote: row["machine"].is_string(),
+            clip: None,
+        });
+        self.replace_value(self.entries.len() - 1, row);
+    }
+
+    fn replace_value(&mut self, i: usize, row: &Value) {
+        let row = row.as_object().unwrap().clone();
+        self.modify(i, |o| *o = row);
     }
 
     /// Rewrites one entry through a full JSON round trip (key order preserved).
@@ -1066,25 +1158,12 @@ fn origin(agent: &str) -> Map<String, Value> {
     }
     if let Some(session) = detect_session_id() {
         if agent == "codex" && m.is_empty() {
-            if let Some(term) = herdr::codex_terminal(&session) {
-                m.insert("hc_terminal".into(), term.clone().into());
-                hc_term = Some(term);
-            }
+            hc_term = herdr::codex_terminal(&session);
         }
         m.insert("session_id".into(), session.into());
     }
     if let Some(term) = hc_term.as_deref() {
-        if let Some(info) = herdr::terminal_origin(term) {
-            if let Some(space) = info.space_id {
-                m.insert("hc_space".into(), space.into());
-            }
-            if let Some(tab) = info.tab_id {
-                m.insert("hc_tab".into(), tab.into());
-            }
-            if let Some(name) = info.space_name {
-                m.insert("hc_space_name".into(), name.into());
-            }
-        }
+        herdr::insert_terminal(&mut m, term);
     }
     m
 }
@@ -1541,16 +1620,19 @@ fn visible<'a>(s: &'a Store, all: bool, project: Option<&'a str>) -> Vec<(usize,
         .collect()
 }
 
-/// Precomputed earliest unfinished clip ID per `(project, group, canonical_cwd)` so
-/// checking readiness across all clips is O(N) instead of O(N²) canonicalizations.
+/// `(machine, project, group, canonical_cwd)`: one ordered sequence of steps.
+type GroupKey = (Option<String>, String, String, String);
+
+/// Precomputed earliest unfinished clip ID per group so checking readiness across all
+/// clips is O(N) instead of O(N²) canonicalizations.
 struct GroupBlockers {
-    earliest: HashMap<(String, String, String), i64>,
+    earliest: HashMap<GroupKey, i64>,
     canon: HashMap<String, String>,
 }
 
 impl GroupBlockers {
     fn new(store: &Store) -> Self {
-        let mut earliest: HashMap<(String, String, String), i64> = HashMap::new();
+        let mut earliest: HashMap<GroupKey, i64> = HashMap::new();
         let mut canon: HashMap<String, String> = HashMap::new();
         for (_, c) in store.clips() {
             let Some(group) = c.group() else { continue };
@@ -1567,7 +1649,12 @@ impl GroupBlockers {
             if c.archived() || c.state() == "succeeded" {
                 continue;
             }
-            let key = (c.project().to_string(), group.to_string(), cwd);
+            let key = (
+                c.machine().map(String::from),
+                c.project().to_string(),
+                group.to_string(),
+                cwd,
+            );
             earliest
                 .entry(key)
                 .and_modify(|id| *id = (*id).min(c.id()))
@@ -1589,7 +1676,12 @@ impl GroupBlockers {
             }
         });
         self.earliest
-            .get(&(clip.project().to_string(), group.to_string(), cwd))
+            .get(&(
+                clip.machine().map(String::from),
+                clip.project().to_string(),
+                group.to_string(),
+                cwd,
+            ))
             .is_none_or(|&min_id| min_id >= clip.id())
     }
 }
@@ -1671,6 +1763,7 @@ pub fn add_clip_record(opts: AddOptions) -> Result<AddedClip, String> {
         .rev()
         .find(|(_, c)| {
             c.pending()
+                && c.machine().is_none()
                 && c.project() == project
                 && c.cmd() == opts.cmd
                 && c.group() == opts.group.as_deref()
@@ -1898,6 +1991,7 @@ fn cmd_list(args: &[String]) {
             format!("  ({})", c.note())
         };
         let id_col = match c.period() {
+            _ if c.machine().is_some() => format!("{:<7}", c.label(&cur_period)),
             Some(ref period) if period != &cur_period => {
                 format!("{:<7}", c.label(&cur_period))
             }
@@ -1944,6 +2038,9 @@ fn cmd_show(args: &[String]) {
     }
     out += &format!("  Queued:   {}\n", local_mdhm(c.ts()));
     out += &format!("  Agent:    {}\n", c.agent());
+    if let Some(machine) = c.machine() {
+        out += &format!("  Machine:  {machine}\n");
+    }
     if !c.cwd().is_empty() {
         out += &format!("  Dir:      {}\n", c.cwd());
     }
@@ -1991,14 +2088,18 @@ fn cmd_copy(args: &[String]) {
             visible(&s, false, a.val("project"))
                 .into_iter()
                 .rev()
-                .find(|(_, c)| blockers.is_ready(c))
+                .find(|(_, c)| c.machine().is_none() && blockers.is_ready(c))
                 .map(|(i, _)| i)
                 .unwrap_or_else(|| die("nothing to copy"))
         }
     };
     let command = require_ready(&s, i);
     let text = if a.flag("cd") {
-        let cur = directory_identity(&std::env::current_dir().unwrap_or_default());
+        // The same path on another machine is a different directory.
+        let cur = match s.clip(i).machine() {
+            None => directory_identity(&std::env::current_dir().unwrap_or_default()),
+            Some(_) => String::new(),
+        };
         wrap_with_cd(command, s.clip(i).cwd(), &cur)
     } else {
         command.to_string()
@@ -2068,7 +2169,8 @@ fn cmd_pull_mode(args: &[String], next: bool) {
                 .map_or_else(|| detect_project(Path::new(&selection_cwd)), String::from);
             let local = a.val("cwd").is_some() || a.val("project").is_none();
             let blockers = GroupBlockers::new(&s);
-            let all_project = visible(&s, false, Some(&project));
+            let mut all_project = visible(&s, false, Some(&project));
+            all_project.retain(|(_, c)| c.machine().is_none());
             let shown: Vec<_> = all_project
                 .iter()
                 .copied()
@@ -2126,6 +2228,7 @@ fn cmd_pull_mode(args: &[String], next: bool) {
     };
     let command = require_ready(&s, i);
     let c = s.clip(i);
+    c.require_local().unwrap_or_else(|e| die(&e));
     let delivered_cmd = if a.flag("cd") {
         wrap_with_cd(command, c.cwd(), &caller_cwd)
     } else {
@@ -2171,7 +2274,12 @@ fn cmd_archive(args: &[String]) {
         Store::load_for_ids(&p, &refs)
     };
     let mut targets: Vec<usize> = if a.pos.is_empty() {
-        visible(&s, false, a.val("project")).iter().map(|&(i, _)| i).collect()
+        // Bulk archiving covers this machine. Name another machine's clips to archive them.
+        visible(&s, false, a.val("project"))
+            .iter()
+            .filter(|(_, c)| c.machine().is_none())
+            .map(|&(i, _)| i)
+            .collect()
     } else {
         a.pos.iter().map(|id| s.find(id)).collect()
     };
@@ -2205,7 +2313,11 @@ fn cmd_mv_project(args: &[String]) {
     let p = paths();
     let _lock = lock(&p);
     let mut s = Store::load(&p);
-    let hits: Vec<usize> = s.clips().filter(|(_, c)| c.project() == old).map(|(i, _)| i).collect();
+    let hits: Vec<usize> = s
+        .clips()
+        .filter(|(_, c)| c.machine().is_none() && c.project() == old)
+        .map(|(i, _)| i)
+        .collect();
     for &i in &hits {
         s.modify(i, |o| {
             o.insert("project".into(), Value::String(new.clone()));
@@ -2417,6 +2529,19 @@ fn cmd_doctor(args: &[String]) {
         None => out += "  info: herdr socket not running (optional)\n",
     }
 
+    match remote::overview(&p) {
+        Ok(machines) => {
+            for (name, ok, text) in machines {
+                warnings += usize::from(!ok);
+                out += &format!("  {}: machine {name}: {text}\n", if ok { "ok" } else { "warn" });
+            }
+        }
+        Err(e) => {
+            warnings += 1;
+            out += &format!("  warn: {e}\n");
+        }
+    }
+
     let codex_cfg = home.join(".codex/config.toml");
     if let Ok(text) = fs::read_to_string(&codex_cfg) {
         if text.contains(".agent-clip") || text.contains(p.dir.to_string_lossy().as_ref()) {
@@ -2476,6 +2601,7 @@ _agent_clip() {
     'projects:List projects'
     'stats:Frequent command analytics'
     'focus:Focus originating terminal'
+    'remote:Follow clips on other machines'
     'herdr-sync:Sync herdr sidebar counts'
     'mcp:Run stdio MCP server'
     'doctor:Check store and integrations'
@@ -2489,7 +2615,7 @@ compdef _agent_clip agent-clip
         "bash" => {
             r#"_agent_clip_complete() {
   local cur="${COMP_WORDS[COMP_CWORD]}"
-  local cmds="add ls show copy pull next run edit pick status wait done failed requeue restore replace archive mv-project projects stats focus herdr-sync mcp doctor completions"
+  local cmds="add ls show copy pull next run edit pick status wait done failed requeue restore replace archive mv-project projects stats focus remote herdr-sync mcp doctor completions"
   if [[ $COMP_CWORD -eq 1 ]]; then
     COMPREPLY=( $(compgen -W "$cmds" -- "$cur") )
   fi
@@ -2498,7 +2624,7 @@ complete -F _agent_clip_complete agent-clip
 "#
         }
         "fish" => {
-            r#"set -l cmds add ls show copy pull next run edit pick status wait done failed requeue restore replace archive mv-project projects stats focus herdr-sync mcp doctor completions
+            r#"set -l cmds add ls show copy pull next run edit pick status wait done failed requeue restore replace archive mv-project projects stats focus remote herdr-sync mcp doctor completions
 complete -c agent-clip -f -n "not __fish_seen_subcommand_from $cmds" -a "$cmds"
 "#
         }
@@ -2536,6 +2662,7 @@ fn main() {
         "stats" => cmd_stats(rest),
         "herdr-sync" => herdr::cmd_sync(rest),
         "focus" => herdr::cmd_focus(rest),
+        "remote" => remote::cmd_remote(rest),
         "mcp" => mcp::cmd_mcp(rest),
         "doctor" => cmd_doctor(rest),
         "completions" => cmd_completions(rest),
@@ -2595,6 +2722,44 @@ mod tests {
 
         assert_eq!(scan_top_level(r#"{"id":1,"archived":true"#), ScannedHeader::default());
         assert_eq!(scan_top_level("not json"), ScannedHeader::default());
+
+        let h = scan_top_level(r#"{"id":5,"machine":"mini","display_id":2,"archived":true}"#);
+        assert!(h.remote);
+        assert_eq!((h.id, h.display_id, h.archived), (Some(5), Some(2), Some(true)));
+        for own in [
+            r#"{"id":5,"machine":null}"#,
+            r#"{"id":5,"machine":""}"#,
+            r#"{"peer":{"machine":"x"}}"#,
+        ] {
+            assert!(!scan_top_level(own).remote, "{own}");
+        }
+    }
+
+    #[test]
+    fn references_name_a_machine_without_shadowing_months() {
+        let machine = |name: &str, period: Option<&str>, n| ClipRef::Machine(name.into(), period.map(String::from), n);
+        assert_eq!(
+            ClipRef::parse("cfe-mac-mini#12"),
+            Some(machine("cfe-mac-mini", None, 12))
+        );
+        assert_eq!(
+            ClipRef::parse("mini#2611-12"),
+            Some(machine("mini", Some("2026-11"), 12))
+        );
+        assert_eq!(
+            ClipRef::parse("2026-11#12"),
+            Some(ClipRef::PeriodDisplay("2026-11".into(), 12))
+        );
+        assert_eq!(
+            ClipRef::parse("2611-12"),
+            Some(ClipRef::PeriodDisplay("2026-11".into(), 12))
+        );
+        assert_eq!(ClipRef::parse("#12"), Some(ClipRef::DisplayOrCanonical(12)));
+        for bad in ["mini#", "mini#@4", "mini#a#4", "mini"] {
+            assert_eq!(ClipRef::parse(bad), None, "{bad}");
+        }
+        assert_eq!(machine_label(Some("mini"), "#12".into()), "mini#12");
+        assert_eq!(machine_label(Some("mini"), "2611-12".into()), "mini#2611-12");
     }
 
     #[test]
@@ -2607,6 +2772,7 @@ mod tests {
                 display_id: None,
                 period: month.map(String::from),
                 ts: Some(ts),
+                remote: false,
                 clip: None,
             };
             let mut store = Store {

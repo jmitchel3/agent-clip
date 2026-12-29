@@ -6,8 +6,8 @@
 
 use super::{
     current_period, detect_project, die, file_stamp, format_clip_label, format_label_with_short, format_short_id,
-    herdr, parse, paths, period_yymm, py_strip, safety, terminal, try_lock, visible, waiters, watch, ClipRef,
-    ReviewKey, Store, PROJECT,
+    herdr, machine_label, parse, paths, period_yymm, py_strip, safety, terminal, try_lock, visible, waiters, watch,
+    ClipRef, ReviewKey, Store, PROJECT,
 };
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -176,6 +176,7 @@ struct Row {
     unavailable: bool,
     display_id: i64,
     period: Option<String>,
+    machine: Option<String>,
     ts: f64,
     project: String,
     note: String,
@@ -197,7 +198,8 @@ struct Row {
 
 impl Row {
     fn label(&self, cur_period: &str) -> String {
-        format_clip_label(self.display_id, self.period.as_deref(), cur_period)
+        let label = format_clip_label(self.display_id, self.period.as_deref(), cur_period);
+        machine_label(self.machine.as_deref(), label)
     }
 
     fn short_id(&self) -> Option<String> {
@@ -205,7 +207,8 @@ impl Row {
     }
 
     fn label_with_short(&self) -> String {
-        format_label_with_short(self.display_id, self.period.as_deref())
+        let label = format_label_with_short(self.display_id, self.period.as_deref());
+        machine_label(self.machine.as_deref(), label)
     }
 }
 
@@ -306,6 +309,7 @@ impl Picker {
                     group.as_deref().unwrap_or(""),
                     period.as_deref().unwrap_or(""),
                     short_id.as_deref().unwrap_or(""),
+                    c.machine().unwrap_or(""),
                 ] {
                     if !part.is_empty() {
                         search.push_str(&part.to_lowercase());
@@ -318,6 +322,7 @@ impl Picker {
                     unavailable: c.available_command().is_err(),
                     display_id: c.display_id(),
                     period,
+                    machine: c.machine().map(String::from),
                     ts: c.ts(),
                     project: c.project().to_string(),
                     note: c.note().to_string(),
@@ -375,6 +380,17 @@ impl Picker {
                     .iter()
                     .enumerate()
                     .filter(|(_, r)| r.display_id == num && r.period.as_deref() == Some(period.as_str()))
+                    .map(|(i, _)| i)
+                    .collect(),
+                ClipRef::Machine(machine, period, num) => self
+                    .rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, r)| {
+                        r.display_id == num
+                            && r.machine.as_deref() == Some(machine.as_str())
+                            && (period.is_none() || r.period == period)
+                    })
                     .map(|(i, _)| i)
                     .collect(),
                 ClipRef::DisplayOrCanonical(num) => {
@@ -589,6 +605,9 @@ fn preview_lines(r: &Row, width: usize) -> Vec<String> {
         r.branch,
         r.agent,
     );
+    if let Some(machine) = &r.machine {
+        details += &format!("\nMachine: {machine}");
+    }
     if let Some(group) = &r.group {
         details += &format!("\nGroup: {group}");
     }
@@ -756,6 +775,9 @@ fn draw(t: &mut Term, p: &mut Picker, hints: &str, status: Option<&str>) {
                 meta.push(r.short_id().unwrap_or_else(|| period.clone()));
             }
         }
+        if let Some(machine) = &r.machine {
+            meta.push(format!("on {machine}"));
+        }
         if p.scope.is_none() {
             meta.push(r.project.clone());
         }
@@ -832,7 +854,11 @@ fn deliver_in_store(
     send: impl FnOnce(&str) -> Result<(), String>,
 ) -> Result<(), String> {
     let i = s.reviewed_index(key)?;
-    send(super::ready_command(s, i)?)?;
+    let command = super::ready_command(s, i)?;
+    if kind == "inserted" {
+        s.clip(i).require_local()?;
+    }
+    send(command)?;
     s.record_delivery(i, kind);
     Ok(())
 }
@@ -1252,6 +1278,7 @@ mod tests {
                         display_id: clip.display_id,
                         period: clip.period.clone(),
                         ts: clip.ts,
+                        remote: false,
                         clip: Some(clip),
                     }
                 })

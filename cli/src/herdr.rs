@@ -229,7 +229,10 @@ pub fn sync_with_store(sock: &Path, store: &Store) -> Result<(), String> {
     }
     let blockers = super::GroupBlockers::new(store);
     let mut pending: HashMap<&str, usize> = HashMap::new();
-    for (_, c) in store.clips().filter(|(_, c)| c.pending() && blockers.is_ready(c)) {
+    for (_, c) in store
+        .clips()
+        .filter(|(_, c)| c.machine().is_none() && c.pending() && blockers.is_ready(c))
+    {
         *pending.entry(c.project()).or_default() += 1;
     }
     // Wall-clock millis keep seq increasing across the separate processes that report.
@@ -329,6 +332,21 @@ pub fn terminal_origin(address: &str) -> Option<TerminalOrigin> {
         tab_id,
         space_name,
     })
+}
+
+/// Record a Herdr app terminal, with its space and tab, as a clip's origin.
+pub fn insert_terminal(clip: &mut serde_json::Map<String, Value>, address: &str) {
+    clip.insert("hc_terminal".into(), address.into());
+    let info = terminal_origin(address).unwrap_or_default();
+    for (key, value) in [
+        ("hc_space", info.space_id),
+        ("hc_tab", info.tab_id),
+        ("hc_space_name", info.space_name),
+    ] {
+        if let Some(value) = value {
+            clip.insert(key.into(), value.into());
+        }
+    }
 }
 
 fn codex_title_matches(title: &str, name: &str) -> bool {
@@ -501,7 +519,8 @@ fn match_open_space<'a>(
             }
         }
     }
-    // 3. Match open local spaces by live terminal directories (space.folder goes stale).
+    // 3. Match open spaces on the clip's machine by live terminal directories (space.folder
+    // goes stale). Only local terminals report a directory here.
     let clip_cwd = clip["cwd"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -525,7 +544,7 @@ fn match_open_space<'a>(
     type SpaceRank = (u8, usize, bool, bool);
     let mut best: Option<(SpaceRank, &'a AppSpace)> = None;
     for space in spaces {
-        if space.machine.is_some() {
+        if space.machine.as_deref() != clip["machine"].as_str() {
             continue;
         }
         let mut live_cwds: Vec<String> = Vec::new();
@@ -823,6 +842,10 @@ fn focus_herdr_app(clip: &Value, term: Option<&str>) -> Result<FocusOutcome, Str
 
 /// Shows the session a clip was queued from in Herdr (Herdr app terminal/space or herdr TUI pane).
 pub fn focus_detailed(clip: &Value) -> Result<FocusOutcome, String> {
+    if clip["machine"].is_string() {
+        // Its tty, pane and Codex thread belong to that machine. Herdr shows its spaces here.
+        return focus_herdr_app(clip, clip["hc_terminal"].as_str().filter(|s| !s.is_empty()));
+    }
     if let Some(term) = clip["hc_terminal"].as_str().filter(|s| !s.is_empty()) {
         return focus_herdr_app(clip, Some(term));
     }
@@ -860,7 +883,7 @@ pub fn focus_detailed(clip: &Value) -> Result<FocusOutcome, String> {
 
 /// Focuses Herdr when available (including open space fallback), else Terminal.app / iTerm2 via tty.
 pub fn focus_any_detailed(clip: &Value) -> Result<FocusOutcome, String> {
-    if has_herdr_app_origin(clip) || clip["herdr_pane"].is_string() {
+    if clip["machine"].is_string() || has_herdr_app_origin(clip) || clip["herdr_pane"].is_string() {
         return focus_detailed(clip);
     }
     if clip["agent"] == "codex" && !clip["tty"].is_string() {

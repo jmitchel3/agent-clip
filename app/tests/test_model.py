@@ -634,11 +634,48 @@ if herdrEnvReady {
         let hangStart = Date()
         let hung = runHerdrApp(["hang"])
         check(!hung.ok && Date().timeIntervalSince(hangStart) < 10, "A stuck herdr-app blocked its caller")
+        // Clips from another machine only ever resolve to that machine's spaces, even for equal paths and names.
+        let remoteLive = ClipRow(["id": 8, "machine": "mini", "project": "beta", "cwd": "/srv/beta", "hc_terminal": "mini/t3"])
+        if case let .liveTerminal(spID, _, _, _, paneID, termID, _, _, _) = state.resolve(for: remoteLive) {
+            check(spID == "mini/sp_r" && paneID == "mini/p3" && termID == "mini/t3", "Remote terminal resolution mismatch")
+        } else { fatalError("Expected liveTerminal for mini/t3") }
+        let remoteCodex = ClipRow(["id": 9, "machine": "mini", "project": "beta", "cwd": expectedBeta, "agent": "codex", "session_id": "x"])
+        check(remoteCodex.canFocusHerdr && state.resolve(for: remoteCodex) == .spaceOpen(spaceID: "mini/sp_r", spaceName: "beta"),
+              "Remote clip without a terminal did not find its machine's space")
+        let otherMachine = ClipRow(["id": 10, "machine": "vps", "project": "beta", "cwd": expectedBeta])
+        check(state.resolve(for: otherMachine) == .none, "Remote clip resolved to a different machine's space")
+        let status = URL(fileURLWithPath: ProcessInfo.processInfo.environment["AGENT_CLIP_TEST_STATUS"]!)
+        try! Data(#"{"focused_pane": "mini/p3"}"#.utf8).write(to: status)
+        check(herdrFocusedDirectory() == "/srv/beta", "Focused remote terminal did not report its folder")
         herdrChecked.signal()
     }
     check(herdrChecked.wait(timeout: .now() + 20) == .success, "Timed out checking HerdrDesktopState")
     print("HerdrDesktopState focused dir, live terminal, closed-terminal space fallback and closed-space checks passed")
 }
+
+// Clips mirrored from another machine: labels, grouping, search and copying.
+let remoteStep: Clip = ["id": 41, "display_id": 2, "period": currentPeriod(), "machine": "mini", "cmd": "make", "cwd": "/tmp/repo",
+                        "project": "demo", "status": "queued", "group": "setup", "peer": ["id": 2]]
+let localStep: Clip = ["id": 40, "display_id": 2, "period": currentPeriod(), "cmd": "make", "cwd": "/tmp/repo",
+                       "project": "demo", "status": "queued", "group": "setup"]
+let mirrored = ClipRow(remoteStep)
+let localRow = ClipRow(localStep, canonicalCWD: "/tmp/repo")
+check(mirrored.displayLabel() == "mini#2" && clipDisplayLabel(remoteStep) == "mini#2", "Remote label lost its machine")
+check(ClipRow(remoteStep.merging(["period": "2025-01"]) { $1 }).displayLabel() == "mini#2501-2", "Remote month label")
+check(mirrored.canonicalCWD == "/tmp/repo", "Remote folder was resolved through local symlinks")
+check(groupBlocker(for: mirrored, in: [localRow, mirrored]) == nil, "A local step blocked another machine's group")
+var resynced = remoteStep
+resynced["peer"] = ["id": 2, "updated_at": 5]
+check(mirrored.matchesPresentation(of: ClipRow(resynced)), "Sync bookkeeping caused a redraw")
+let remotePicker = PickerModel()
+remotePicker.activeDirectory = "/tmp/repo"
+remotePicker.load([mirrored, localRow])
+check(!remotePicker.isDifferentDirectory(mirrored), "Remote folder was compared with a local one")
+remotePicker.query = "mini#2"
+check(remotePicker.items.map(\.id) == [41], "Machine reference did not select its clip")
+remotePicker.query = "mini"
+check(remotePicker.items.map(\.id) == [41], "Machine name is not searchable")
+print("Remote clip labels, groups, search and folder checks passed")
 print("Swift model and store regression checks passed")
 '''
 
@@ -703,6 +740,12 @@ def main():
                     "id": "tb_b2", "name": "2", "active": True,
                     "terminals": [{"terminal": "t3", "pane": "p3", "app": "antigravity", "sub_agents": [{"terminal": "t3s"}]}]
                 }]
+            }, {
+                "id": "mini/sp_r", "name": "beta", "folder": "/srv", "machine": "mini", "active": False,
+                "tabs": [{
+                    "id": "mini/tb_r", "name": "1", "active": True,
+                    "terminals": [{"terminal": "mini/t3", "pane": "mini/p3", "app": "codex", "sub_agents": []}]
+                }]
             }]
         }))
         st_path = root / "herdr-status.json"
@@ -717,6 +760,11 @@ def main():
         fake_herdr_app.chmod(0o755)
         env["AGENT_CLIP_HERDR_APP_BIN"] = str(fake_herdr_app)
         env["AGENT_CLIP_HERDR_APP_TIMEOUT"] = "2"
+        fake_hc = root / "fake-hc"
+        fake_hc.write_text("#!/bin/sh\n[ \"$1 $2\" = 'get mini/t3' ] && echo '{\"cwd\": \"/srv/beta\", \"last_cwd\": null}'\n")
+        fake_hc.chmod(0o755)
+        env["AGENT_CLIP_HC_BIN"] = str(fake_hc)
+        env["AGENT_CLIP_TEST_STATUS"] = str(st_path)
         env["AGENT_CLIP_TEST_BETA_DIR"] = str(beta_dir)
         env["AGENT_CLIP_TEST_GAMMA_DIR"] = str(gamma_dir)
         # Compile before starting the timed event-loop checks. The interpreter can

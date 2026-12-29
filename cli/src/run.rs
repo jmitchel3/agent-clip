@@ -154,6 +154,7 @@ pub fn cmd_run(args: &[String]) {
                     let blockers = GroupBlockers::new(&s);
                     let matching: Vec<_> = visible(&s, false, Some(&project))
                         .into_iter()
+                        .filter(|(_, c)| c.machine().is_none())
                         .filter(|(_, c)| {
                             (!local || c.cwd().is_empty() || same_directory(c.cwd(), &caller_cwd))
                                 && a.val("group").is_none_or(|g| c.group() == Some(g))
@@ -205,6 +206,7 @@ pub fn cmd_run(args: &[String]) {
                 }
             }
             require_ready(&s, idx);
+            s.clip(idx).require_local().unwrap_or_else(|e| die(&e));
             s.clip(idx).clone()
         };
 
