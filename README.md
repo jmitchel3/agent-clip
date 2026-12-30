@@ -29,6 +29,7 @@ agent-clip gives every agent session one shared queue. Agents drop commands in. 
 | How | What happens |
 | --- | --- |
 | **Toast** | A card pops up top-right when an agent queues something and stays until you use it (drag it anywhere to move it out of the way). Click to copy (or open Preview first if flagged destructive): it briefly confirms in green with **✓ Done** / **✗ Failed** buttons and fades out cleanly without keeping focus, and brings the agent's terminal forward if jump-to-terminal is enabled. Use `< >` to step through a burst, **Preview** / **Copy + cd** / **Archive** inline, hover back on to hold, or hit ✕ to dismiss one (`⌥✕` dismisses all). |
+| **Link in the agent's reply** | ⌘-click `agent-clip #12` to copy it, as if you had clicked its toast. Destructive commands open in Preview first. See [Links](#links). |
 | **⌘⇧C** or click the menu bar icon | A persistent, movable, resizable window. Actively waited-on clips pin to the top with a live `⏳` badge; **⌘⇧C ↩** copies the top match. Stays open until you close it with the red macOS close button, `⌘W`, `esc`, or clicking the menu bar icon again. |
 | **⌃⌥C** | Copies the newest ready command for the current project. No UI. |
 | **`ac`** / **`^X^A`** in your terminal | Load the newest ready command for the current folder. Use `ac 12` for a specific clip, `ac -i` for the picker, or `ac --group setup` for the next step. In Bash, plain `ac` puts the command in history for Up-arrow recall. |
@@ -136,6 +137,23 @@ rows = [["state_icon", "workspace", "$clips"], ["branch", "git_status"]]
 A space counts ready queued commands for every project open in its panes. Group steps waiting on an earlier step are excluded. The count refreshes when clips change (from the CLI, the picker or the menu bar app) and when panes, tabs or spaces open or change focus. `agent-clip herdr-sync` refreshes it by hand.
 
 `agent-clip pick` also works on its own in any terminal: it prints the chosen command, so `cmd=$(agent-clip pick)` works.
+
+## Links
+
+`agent-clip add` prints a Markdown link for the agent to put in its reply:
+
+```
+agent-clip #12 [my-app] gh auth login
+Link for your reply: [agent-clip #12](agent-clip://copy/3f9a2c417be0d5e8)
+```
+
+Opening it copies the clip and confirms with a toast. `open agent-clip://copy/…` does the same from a script.
+
+- **It works across machines.** A link printed on a machine you follow copies that clip on this Mac.
+- **It follows the clip.** After `replace`, the same link copies the new command. An archived clip has to be restored first.
+- **It can't be guessed.** A link holds a random key, never a clip number or command text, so a web page can't use one to change your clipboard.
+- **The agent and terminal must support links.** The agent has to render Markdown links as terminal hyperlinks (OSC 8), as Claude Code does, and the terminal has to open them.
+- **Older clips have no link.** One queued before this feature gets a link when an agent queues the same command again.
 
 ## Clips from other machines
 
@@ -255,7 +273,7 @@ Paste this into `~/.claude/CLAUDE.md`, `~/.codex/AGENTS.md`, and `~/.grok/AGENTS
   gh auth login --scopes repo
   EOF
   ```
-- Project is auto-detected from the git repo (override with `-p name`). Plain bash, no `!` prefix. In your reply, name the clip in one line (e.g. "queued #12: gh auth login").
+- Project is auto-detected from the git repo (override with `-p name`). Plain bash, no `!` prefix. In your reply, name the clip in one line, using the Markdown link that `add` prints (e.g. "queued [agent-clip #12](agent-clip://copy/3f9a2c417be0d5e8): gh auth login").
 - Queue from the exact directory where the command should run, or use `--cwd DIR`. Use a shared `--group NAME` for steps that must happen in order.
 - A copied or inserted clip is not proof of completion. Check `agent-clip status ID --json` or use `agent-clip wait ID --timeout 30` when waiting for a recorded result.
 - `agent-clip stats` shows commands repeated across sessions; suggest an alias or script when something keeps coming up.
@@ -309,7 +327,7 @@ Configure your MCP client to start `agent-clip` with the argument `mcp` over std
 
 | Tool | Behavior |
 | --- | --- |
-| `queue_command` | Returns the permanent integer `id`, monthly reference, revision and command assessment. |
+| `queue_command` | Returns the permanent integer `id`, monthly reference, `link`, revision and command assessment. |
 | `get_command_status` | Reads the current status, history and any active waiter. |
 | `list_pending` | Filters to queued, available commands before applying `limit`. Check `ready` for blocked group steps. Archived queued rows require `include_archived` and are never ready. |
 | `wait_for_command` | Tracks one revision. Accepts an optional `revision` and `timeout_seconds`. Other requests can proceed during a wait, with up to 32 concurrent waits. Match replies by request ID. |

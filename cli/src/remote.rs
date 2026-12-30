@@ -286,6 +286,7 @@ fn exported(s: &Store, i: usize) -> Value {
     let mut row = s.public_value(i);
     let o = row.as_object_mut().unwrap();
     o.remove("short_id");
+    o.remove("link");
     o.remove("expired");
     // Only this machine can match a detached Codex thread to its terminal.
     if !s.clip(i).archived() && o.get("agent").is_some_and(|a| a == "codex") {

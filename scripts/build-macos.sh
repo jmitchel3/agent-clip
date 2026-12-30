@@ -73,6 +73,11 @@ cat > "$APP/Contents/Info.plist" <<EOF
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>CFBundleIconFile</key><string>AppIcon</string>
   <key>LSUIElement</key><true/>
+  <key>CFBundleURLTypes</key>
+  <array><dict>
+    <key>CFBundleURLName</key><string>$LABEL</string>
+    <key>CFBundleURLSchemes</key><array><string>agent-clip</string></array>
+  </dict></array>
   <key>NSAppleEventsUsageDescription</key>
   <string>Reads the front Terminal tab's directory to filter commands by project, and brings the agent's terminal tab forward when you click a toast.</string>
 </dict>

@@ -32,6 +32,7 @@ class Distribution(unittest.TestCase):
             version = info["CFBundleShortVersionString"]
             self.assertEqual(info["CFBundleVersion"], version)
             self.assertEqual(info["LSMinimumSystemVersion"], "14.0")
+            self.assertEqual(info["CFBundleURLTypes"][0]["CFBundleURLSchemes"], ["agent-clip"])
             self.assertTrue((app / "Contents/Resources/AppIcon.icns").is_file())
             self.assertIn(f"agent-clip-v{version}-macos-", archive.name)
             plugin = stage / "herdr/herdr-plugin.toml"

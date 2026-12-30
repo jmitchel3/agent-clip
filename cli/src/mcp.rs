@@ -169,7 +169,7 @@ fn tool_definitions() -> Value {
     json!([
         {
             "name": "queue_command",
-            "description": "Queue a shell command on agent-clip for the user to review and run (logins, sudo, interactive tools, deploys, etc.).",
+            "description": "Queue a shell command on agent-clip for the user to review and run (logins, sudo, interactive tools, deploys, etc.). Name the clip in your reply as a Markdown link to the returned `link`, such as [agent-clip #12](LINK); clicking it copies the command.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -298,6 +298,7 @@ fn tool_queue_command(args: &Value) -> Result<Value, String> {
         "display_id": added.display_id,
         "period": added.period,
         "short_id": super::format_short_id(added.display_id, Some(&added.period)),
+        "link": super::clip_link(&added.key),
         "project": added.project,
         "status": "queued",
         "already_queued": added.already_queued,

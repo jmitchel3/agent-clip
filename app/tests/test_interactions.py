@@ -26,6 +26,8 @@ def main():
             for clip_id in range(1, 2001):
                 record = dict(id=clip_id, cmd=f"echo test-{clip_id}", cwd="/tmp",
                               project="interaction", status="queued")
+                if clip_id == 1997:
+                    record.update(key="3f9a2c417be0d5e8", hc_terminal="t8")
                 if clip_id == 2000:
                     record.update(agent="codex", session_id="detached-thread")
                 elif clip_id == 1999:

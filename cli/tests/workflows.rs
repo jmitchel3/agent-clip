@@ -732,6 +732,7 @@ fn monthly_display_ids_reset_while_preserving_canonical_ids_and_lookup() {
     assert_eq!(queued["id"], 504);
     assert_eq!(queued["display_id"], 3);
     assert_eq!(queued["period"], cur_period);
+    assert!(queued["link"].as_str().unwrap().starts_with("agent-clip://copy/"));
     let st: Value = serde_json::from_str(replies[1]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(st["id"], 504);
     assert_eq!(st["display_id"], 3);
